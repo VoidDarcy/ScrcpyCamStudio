@@ -10,7 +10,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
 
@@ -47,7 +48,10 @@ pub async fn run_tool_async(exe_path: &str, args: &[&str], timeout_ms: u64) -> T
     }
 
     let mut cmd = Command::new(exe_path);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(dir) = Path::new(exe_path).parent() {
         cmd.current_dir(dir);
     }
@@ -81,6 +85,114 @@ pub async fn scan_adb_devices(adb_path: &str) -> Result<Vec<DeviceInfo>, String>
         return Err(out.stderr);
     }
     Ok(parsers::parse_adb_devices(&out.stdout))
+}
+
+pub fn parse_track_devices_frame_len(header: &[u8; 4]) -> Option<usize> {
+    let s = std::str::from_utf8(header).ok()?;
+    usize::from_str_radix(s, 16).ok()
+}
+
+pub async fn track_adb_devices_once<F, Fut>(adb_path: &str, mut on_change: F) -> Result<(), String>
+where
+    F: FnMut(Vec<DeviceInfo>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let addr = "127.0.0.1:5037";
+    let mut stream =
+        match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                if adb_path.trim().is_empty() || !Path::new(adb_path).is_file() {
+                    return Err("ADB binary not found".to_string());
+                }
+                let _ = run_tool_async(adb_path, &["start-server"], 8000).await;
+                tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| "Timed out connecting to ADB server".to_string())?
+                    .map_err(|e| format!("Could not connect to ADB server: {e}"))?
+            }
+        };
+
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.write_all(b"0012host:track-devices"),
+    )
+    .await
+    .map_err(|_| "Timed out sending host:track-devices".to_string())?
+    .map_err(|e| format!("Failed writing host:track-devices: {e}"))?;
+
+    let mut status = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut status))
+        .await
+        .map_err(|_| "Timed out awaiting ADB OKAY".to_string())?
+        .map_err(|e| format!("Failed reading ADB status: {e}"))?;
+    if &status != b"OKAY" {
+        return Err(format!(
+            "ADB rejected host:track-devices: {}",
+            String::from_utf8_lossy(&status)
+        ));
+    }
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| format!("ADB track-devices stream closed: {e}"))?;
+        let Some(len) = parse_track_devices_frame_len(&len_buf) else {
+            return Err("Malformed ADB track-devices frame length".to_string());
+        };
+        if len > 256 * 1024 {
+            return Err("ADB track-devices frame exceeded safety cap".to_string());
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(|e| format!("ADB track-devices payload error: {e}"))?;
+        }
+        // Fetch rich `-l` model names once per actual USB/Wi-Fi plug/unplug/auth event.
+        if let Ok(devs) = scan_adb_devices(adb_path).await {
+            on_change(devs).await;
+        }
+    }
+}
+
+pub fn escape_ffmpeg_filter_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 16);
+    for ch in path.chars() {
+        match ch {
+            '\\' => out.push('/'),
+            ':' | '\'' | '[' | ']' | ',' | ';' | '%' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn finalize_temp_video(tmp_path: &Path, final_path: &Path) -> AppResult<()> {
+    let meta = std::fs::metadata(tmp_path)
+        .map_err(|e| AppError::Process(format!("Output file missing after FFmpeg: {e}")))?;
+    if !meta.is_file() || meta.len() == 0 {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(AppError::Process(
+            "FFmpeg produced an empty output file.".to_string(),
+        ));
+    }
+    if std::fs::rename(tmp_path, final_path).is_err() {
+        let _ = std::fs::remove_file(final_path);
+        if let Err(e) = std::fs::rename(tmp_path, final_path) {
+            let _ = std::fs::remove_file(tmp_path);
+            return Err(AppError::Process(format!(
+                "Could not finalize output file: {e}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn build_device_flag_args(settings: &StudioSettings) -> Vec<String> {
@@ -190,7 +302,10 @@ pub async fn remux_recording_faststart(ffmpeg_path: &str, input_path: &str) -> A
     let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
     let stem = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let out_path = parent.join(format!("{stem}_YouTube.mp4"));
+    let tmp_path = parent.join(format!("{stem}_YouTube.tmp.mp4"));
     let out_str = out_path.to_string_lossy().into_owned();
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&tmp_path);
 
     let out = run_tool_async(
         ffmpeg_path,
@@ -202,15 +317,17 @@ pub async fn remux_recording_faststart(ffmpeg_path: &str, input_path: &str) -> A
             "copy",
             "-movflags",
             "+faststart",
-            &out_str,
+            &tmp_str,
         ],
         120_000,
     )
     .await;
 
     if out.exit_code == 0 {
+        finalize_temp_video(&tmp_path, &out_path)?;
         Ok(out_str)
     } else {
+        let _ = std::fs::remove_file(&tmp_path);
         Err(AppError::Process(format!(
             "FFmpeg remux failed: {}",
             out.stderr.trim()
@@ -238,12 +355,12 @@ pub async fn export_graded_recording(
     let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
     let stem = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let out_path = parent.join(format!("{stem}_Graded.mp4"));
+    let tmp_path = parent.join(format!("{stem}_Graded.tmp.mp4"));
     let out_str = out_path.to_string_lossy().into_owned();
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&tmp_path);
 
-    let escaped = cube_lut_path
-        .replace('\\', "/")
-        .replace(':', "\\:")
-        .replace('\'', "\\'");
+    let escaped = escape_ffmpeg_filter_path(cube_lut_path);
     let vf = format!("lut3d=file='{escaped}':interp=tetrahedral");
 
     let out = run_tool_async(
@@ -266,15 +383,17 @@ pub async fn export_graded_recording(
             "copy",
             "-movflags",
             "+faststart",
-            &out_str,
+            &tmp_str,
         ],
         180_000,
     )
     .await;
 
     if out.exit_code == 0 {
+        finalize_temp_video(&tmp_path, &out_path)?;
         Ok(out_str)
     } else {
+        let _ = std::fs::remove_file(&tmp_path);
         Err(AppError::Process(format!(
             "FFmpeg graded export failed: {}",
             out.stderr.trim()
@@ -432,7 +551,8 @@ impl ScrcpyManager {
             let mut cmd = Command::new(&bins.scrcpy_path);
             cmd.args(&built.args)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
             if let Some(dir) = Path::new(&bins.scrcpy_path).parent() {
                 cmd.current_dir(dir);
             }
@@ -676,11 +796,25 @@ impl ScrcpyManager {
                             format!("scrcpy exited (code={code})."),
                         );
 
-                        if was_rec && !rec_path.is_empty() && Path::new(&rec_path).exists() {
-                            mgr_exit.emit_log("success", format!("Recording saved: {rec_path}"));
-                            let _ = mgr_exit
-                                .events_tx
-                                .send(SessionEvent::RecordingFinished(rec_path.clone()));
+                        if was_rec && !rec_path.is_empty() {
+                            match std::fs::metadata(&rec_path) {
+                                Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                                    mgr_exit.emit_log(
+                                        "success",
+                                        format!("Recording saved: {rec_path}"),
+                                    );
+                                    let _ = mgr_exit
+                                        .events_tx
+                                        .send(SessionEvent::RecordingFinished(rec_path.clone()));
+                                }
+                                Ok(_) => {
+                                    mgr_exit.emit_log(
+                                        "warn",
+                                        format!("Recording file is empty and was not indexed: {rec_path}"),
+                                    );
+                                }
+                                Err(_) => {}
+                            }
                         }
 
                         {
@@ -952,4 +1086,23 @@ pub fn full_command_line_quote_note(exe: &str, args: &[String]) -> String {
         quote_arg(exe),
         command_builder::join_arguments(args)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_ffmpeg_filter_path_escapes_special_filtergraph_chars() {
+        let raw = r"C:\LUTs\My [Grade], v1; 100%'s.cube";
+        let escaped = escape_ffmpeg_filter_path(raw);
+        assert_eq!(escaped, r"C\:/LUTs/My \[Grade\]\, v1\; 100\%\'s.cube");
+    }
+
+    #[test]
+    fn parse_track_devices_frame_len_handles_hex_and_rejects_garbage() {
+        assert_eq!(parse_track_devices_frame_len(b"0000"), Some(0));
+        assert_eq!(parse_track_devices_frame_len(b"001a"), Some(26));
+        assert_eq!(parse_track_devices_frame_len(b"ZZZZ"), None);
+    }
 }

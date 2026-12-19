@@ -201,6 +201,7 @@ fn run_self_test() -> Result<(), String> {
             name: "scrcpy-win64-v4.1.zip".to_string(),
             browser_download_url: "https://example.com/scrcpy.zip".to_string(),
             size: 100,
+            digest: None,
         }],
     };
     check(

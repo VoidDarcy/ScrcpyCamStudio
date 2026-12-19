@@ -423,7 +423,8 @@ pub fn align_docked_camera(
     show_on_top_of_host: bool,
     host_minimized: bool,
 ) {
-    if cam_hwnd == 0 || host_hwnd == 0 || !is_window_valid(cam_hwnd) {
+    if cam_hwnd == 0 || host_hwnd == 0 || !is_window_valid(cam_hwnd) || !is_window_valid(host_hwnd)
+    {
         return;
     }
     let cam = HWND(cam_hwnd as *mut _);
@@ -580,7 +581,9 @@ unsafe extern "system" fn host_dock_wndproc(
     if !reentrant {
         let state = dock_state_lock().lock().map(|g| *g).unwrap_or_default();
         let host_raw = hwnd.0 as isize;
-        if state.cam_hwnd != 0 && is_window_valid(state.cam_hwnd) {
+        if state.cam_hwnd != 0 && !is_window_valid(state.cam_hwnd) {
+            clear_host_dock_lock();
+        } else if state.cam_hwnd != 0 && is_window_valid(state.cam_hwnd) {
             match msg {
                 WM_WINDOWPOSCHANGING => {
                     if state.show && !is_host_minimized(host_raw) && lparam.0 != 0 {
@@ -685,11 +688,11 @@ pub fn undock_camera_window(cam_hwnd: isize, original_style: isize) {
         SetWindowPos(
             cam,
             HWND_TOP,
-            120,
-            120,
             0,
             0,
-            SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
     };
     let _ = unsafe { ShowWindow(cam, SW_RESTORE) };
@@ -930,13 +933,32 @@ foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
     Ok("Added to Desktop and Start Menu! Search \"Scrcpy Cam Studio\" in Windows Start, or right-click to Pin to Taskbar.".to_string())
 }
 
+fn is_valid_icon_file_path(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    let ext_ok = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ico"));
+    if !ext_ok {
+        return false;
+    }
+    let s = p.to_string_lossy();
+    !s.chars()
+        .any(|c| c.is_control() || c == ',' || c == '\r' || c == '\n')
+}
+
 pub fn update_existing_shortcuts_icon(ico_path: Option<&Path>) -> Result<usize, String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Could not determine current executable path: {e}"))?;
     let exe_str = exe_path.to_string_lossy().into_owned();
     let icon_loc = match ico_path {
-        Some(p) if p.exists() => format!("{},0", p.to_string_lossy()),
-        _ => format!("{exe_str},0"),
+        Some(p) if !is_valid_icon_file_path(p) => {
+            return Err("Invalid shortcut icon path (expected a regular .ico file).".to_string());
+        }
+        Some(p) => format!("{},0", p.to_string_lossy()),
+        None => format!("{exe_str},0"),
     };
 
     let mut existing: Vec<std::path::PathBuf> = Vec::new();
@@ -963,13 +985,20 @@ pub fn update_existing_shortcuts_icon(ico_path: Option<&Path>) -> Result<usize, 
 
     let script = r#"
 $sh = New-Object -ComObject WScript.Shell
+$updated = 0
 foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
-    if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path $p)) {
-        $sc = $sh.CreateShortcut($p)
-        $sc.IconLocation = $env:SCS_ICON
-        $sc.Save()
+    if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p)) {
+        try {
+            $sc = $sh.CreateShortcut($p)
+            $sc.IconLocation = $env:SCS_ICON
+            $sc.Save()
+            $updated++
+        } catch {
+            # Ignore read-only or protected shortcut files gracefully
+        }
     }
 }
+Write-Output $updated
 "#;
     let mut cmd = Command::new("powershell");
     configure_std_no_window(&mut cmd);
@@ -1008,7 +1037,11 @@ foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
             err
         });
     }
-    Ok(existing.len())
+    let updated = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(0);
+    Ok(updated)
 }
 
 struct CaptureDcGuard {

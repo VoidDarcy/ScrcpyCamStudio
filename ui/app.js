@@ -1649,12 +1649,21 @@
     };
     const vs = compile(gl.VERTEX_SHADER, vsSrc);
     const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return null;
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      return null;
+    }
     const prog = gl.createProgram();
     gl.attachShader(prog, vs);
     gl.attachShader(prog, fs);
     gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      return null;
+    }
     gl.useProgram(prog);
 
     const buf = gl.createBuffer();
@@ -1684,6 +1693,12 @@
     gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 17, 17, 17, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
 
     let hasCustomLut = false;
+    let disposed = false;
+    const onContextLost = (ev) => {
+      ev.preventDefault();
+      disposed = true;
+    };
+    canvas.addEventListener("webglcontextlost", onContextLost);
     const loc = (n) => gl.getUniformLocation(prog, n);
     const u = {
       tex: loc("u_tex"),
@@ -1710,7 +1725,11 @@
     gl.uniform1i(u.customLut, 1);
 
     return {
+      isDisposed() {
+        return disposed || gl.isContextLost();
+      },
       setCustomLut(rgb17) {
+        if (disposed || gl.isContextLost()) return;
         if (!rgb17 || rgb17.length !== 17 * 17 * 17 * 3) {
           hasCustomLut = false;
           return;
@@ -1722,12 +1741,14 @@
         hasCustomLut = true;
       },
       uploadFrame(source) {
+        if (disposed || gl.isContextLost()) return;
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, frameTex);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
       },
       render(grade, opts = {}) {
+        if (disposed || gl.isContextLost()) return;
         const g = grade || DEFAULT_COLOR_GRADE;
         gl.viewport(0, 0, canvas.width, canvas.height);
         gl.useProgram(prog);
@@ -1750,6 +1771,21 @@
         gl.uniform3f(u.gamma, Number(g.gamma_r) || 0, Number(g.gamma_g) || 0, Number(g.gamma_b) || 0);
         gl.uniform3f(u.gain, Number(g.gain_r) || 0, Number(g.gain_g) || 0, Number(g.gain_b) || 0);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        canvas.removeEventListener("webglcontextlost", onContextLost);
+        try {
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.bindTexture(gl.TEXTURE_3D, null);
+          gl.bindBuffer(gl.ARRAY_BUFFER, null);
+          gl.useProgram(null);
+          gl.deleteTexture(frameTex);
+          gl.deleteTexture(lutTex);
+          gl.deleteBuffer(buf);
+          gl.deleteProgram(prog);
+        } catch (_) {}
       },
     };
   }
@@ -1841,16 +1877,33 @@
     hctx.globalCompositeOperation = "source-over";
   }
 
+  function disposePreviewGradeRenderer() {
+    if (previewGradeRenderer) {
+      previewGradeRenderer.dispose();
+      previewGradeRenderer = null;
+    }
+    const glCanvas = $("preview-grade-canvas");
+    if (glCanvas) {
+      glCanvas.width = 1;
+      glCanvas.height = 1;
+      glCanvas.classList.add("hidden");
+    }
+  }
+
   function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
+    if (document.hidden) return;
     const glCanvas = $("preview-grade-canvas");
     const vecWrap = $("preview-chicken-wrap");
     if (!glCanvas || !vecWrap || !S) return;
     const g = ensureGradeObj();
     const useGl = Boolean(g.pro_mode_enabled && (!g.bypass || gradeSplitEnabled || proGradeOpen));
     if (!useGl) {
-      glCanvas.classList.add("hidden");
+      disposePreviewGradeRenderer();
       vecWrap.classList.remove("grade-hidden-vec");
       return;
+    }
+    if (previewGradeRenderer?.isDisposed?.()) {
+      previewGradeRenderer = null;
     }
     if (!previewGradeRenderer) {
       previewGradeRenderer = createWebGLGradeRenderer(glCanvas);
@@ -2797,6 +2850,9 @@
       return;
     }
     if (tile.parentElement !== targetStage) {
+      if (effectivePhoto && photoStreamActive) {
+        disposePreviewGradeRenderer();
+      }
       targetStage.prepend(tile);
       renderPreviewDom();
       scheduleStageRectSync();
@@ -3597,8 +3653,16 @@
       } catch (_) {}
       photoDecoder = null;
     }
+    if (photoGradeRenderer) {
+      photoGradeRenderer.dispose();
+      photoGradeRenderer = null;
+    }
+    gradeLastPhotoFrame = false;
+    photoUse2dFallback = false;
     const canvas = $("photo-live-canvas");
     if (canvas) {
+      canvas.width = 1;
+      canvas.height = 1;
       canvas.classList.add("hidden");
     }
     $("photo-app-shell")?.classList.remove("stream-live");
@@ -3607,44 +3671,51 @@
   }
 
   function renderPhotoVideoFrame(frame) {
-    const canvas = $("photo-live-canvas");
-    if (!canvas) {
-      frame.close();
-      return;
-    }
-    const vw = frame.displayWidth || frame.codedWidth || 0;
-    const vh = frame.displayHeight || frame.codedHeight || 0;
-    if (vw > 0 && vh > 0 && (canvas.width !== vw || canvas.height !== vh)) {
-      canvas.width = vw;
-      canvas.height = vh;
-    }
-
-    if (!photoUse2dFallback && !photoGradeRenderer) {
-      photoGradeRenderer = createWebGLGradeRenderer(canvas);
-      if (photoGradeRenderer && gradeCustomLutRgb17) {
-        photoGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+    try {
+      const canvas = $("photo-live-canvas");
+      if (document.hidden || !canvas) {
+        return;
       }
-      if (!photoGradeRenderer) {
-        photoUse2dFallback = true;
+      const vw = frame.displayWidth || frame.codedWidth || 0;
+      const vh = frame.displayHeight || frame.codedHeight || 0;
+      if (vw > 0 && vh > 0 && (canvas.width !== vw || canvas.height !== vh)) {
+        canvas.width = vw;
+        canvas.height = vh;
       }
-    }
 
-    if (photoGradeRenderer) {
-      photoGradeRenderer.uploadFrame(frame);
-      photoGradeRenderer.render(ensureGradeObj(), { splitEnabled: false, splitX: 0.5 });
-      gradeLastPhotoFrame = true;
-    } else {
-      const ctx = canvas.getContext("2d", { alpha: false });
-      if (ctx) {
-        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      if (photoGradeRenderer?.isDisposed?.()) {
+        photoGradeRenderer = null;
       }
-    }
-    frame.close();
+      if (!photoUse2dFallback && !photoGradeRenderer) {
+        photoGradeRenderer = createWebGLGradeRenderer(canvas);
+        if (photoGradeRenderer && gradeCustomLutRgb17) {
+          photoGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+        }
+        if (!photoGradeRenderer) {
+          photoUse2dFallback = true;
+        }
+      }
 
-    if (!photoStreamActive) {
-      photoStreamActive = true;
-      canvas.classList.remove("hidden");
-      syncSettingsUi();
+      if (photoGradeRenderer) {
+        photoGradeRenderer.uploadFrame(frame);
+        photoGradeRenderer.render(ensureGradeObj(), { splitEnabled: false, splitX: 0.5 });
+        gradeLastPhotoFrame = true;
+      } else {
+        const ctx = canvas.getContext("2d", { alpha: false });
+        if (ctx) {
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        }
+      }
+
+      if (!photoStreamActive) {
+        photoStreamActive = true;
+        canvas.classList.remove("hidden");
+        syncSettingsUi();
+      }
+    } finally {
+      try {
+        frame.close();
+      } catch (_) {}
     }
   }
 
@@ -4946,7 +5017,12 @@
         snapNotchSlider($("mode-notch")?.dataset.mode === "photo" ? "photo" : "video", true);
       }
     });
-    document.addEventListener("visibilitychange", scheduleStageRectSync);
+    document.addEventListener("visibilitychange", () => {
+      scheduleStageRectSync();
+      if (!document.hidden) {
+        renderPreviewDom();
+      }
+    });
   }
 
   async function wireBackendEvents() {

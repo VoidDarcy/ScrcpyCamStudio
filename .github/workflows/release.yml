@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.0.1)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.0.1'
         type: string
       prerelease:
         description: 'Mark as pre-release?'
@@ -58,7 +58,26 @@ jobs:
           cargo test
 
       - name: Build standalone Windows release
-        run: cargo build --release
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $flags = @(
+            "--remap-path-prefix=$env:USERPROFILE=/home",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$PWD=/workspace"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1f)
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release build failed with exit code $LASTEXITCODE."
+          }
+
+          $exeBytes = [System.IO.File]::ReadAllBytes("target\release\ScrcpyCamStudio.exe")
+          $exeAscii = [System.Text.Encoding]::ASCII.GetString($exeBytes)
+          $leakHits = [regex]::Matches($exeAscii, 'C:\\Users\\[^\s\x00"''<>]+', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).Count
+          if ($leakHits -gt 0) {
+            throw "Binary privacy check failed: found $leakHits embedded C:\Users\ path(s) in release executable."
+          }
+          Write-Host "Binary privacy check passed: 0 embedded C:\Users\ paths."
 
       - name: Verify self-test on compiled binary
         run: |
@@ -75,7 +94,7 @@ jobs:
 
           $tag = $env:RELEASE_TAG
           $ver = ($tag -replace '^v', '') -replace '-.*$', ''
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.1" }
 
           $portableName = "ScrcpyCamStudio-$tag-Portable.exe"
           $portablePath = Join-Path $releaseDir $portableName
@@ -122,6 +141,13 @@ jobs:
           - **Standalone Portable App:** Or download ``$(Split-Path -Leaf $portablePath)`` directly — single ``.exe``, zero folders to extract.
           - Official ``scrcpy`` downloads automatically on first use if not already installed on your PC.
           - Includes **Pro Color Grade** (WebGL2 preview, 3-way wheels, ``.cube`` 3D LUTs, OBS sync, interactive 3D layer stack), **Standalone Photos Mode** (fullscreen WebCodecs viewfinder), and **Custom SVG Preview Canvas** with optional app-icon sync.
+
+          ### Security, Privacy & Performance Hardening
+          - Enabled ``tauri/custom-protocol``, ``strip = true``, ``debug = false``, and ``--remap-path-prefix`` so zero build-machine paths are embedded in release executables (verified automatically in CI).
+          - Enabled a strict Content Security Policy (CSP), full ``.svg`` upload/mascot sanitization, ``.cube`` 3D LUT bounds validation (16 MB / 65³ cap), canonical ``delete_recording`` containment, ``adb shell`` argument sanitization, FFmpeg filtergraph & ``.bat`` escaping, and ``.ico`` validation for shortcut updates.
+          - Hardened auto-provisioning with HTTPS-only ``Genymobile/scrcpy`` URL allowlisting, SHA-256 verification (``digest`` / ``SHA256SUMS.txt``), archive/zip-bomb caps, symlink skipping, and GitHub API rate-limit redirect fallback.
+          - Replaced 4-second ``adb devices`` polling with event-driven ``host:track-devices`` (exponential backoff) and notification-gated the dock guard for zero idle wakeups; added ``kill_on_drop(true)``, atomic config/preset & FFmpeg temp writes, multi-device ``-s <serial>`` targeting, multi-monitor-safe undock, ``try/finally`` WebCodecs ``VideoFrame.close()``, WebGL2 disposal/context-loss handling, and hidden-tab GPU pause.
+          - Updated ``README.md`` with full prerequisites (including Android 12+ and OBS WebSocket v5), Installer vs. Portable storage details, SmartScreen notice, and a Troubleshooting FAQ.
           "@
 
           gh release view "$tag" *> $null

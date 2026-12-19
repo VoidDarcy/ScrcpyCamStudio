@@ -6,6 +6,9 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
+pub const MAX_CUBE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_LUT_DIM: usize = 65;
+
 #[derive(Debug, Clone)]
 pub struct CubeLut3D {
     pub title: String,
@@ -73,11 +76,18 @@ impl CubeLut3D {
 }
 
 pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
+    if raw.len() as u64 > MAX_CUBE_FILE_BYTES {
+        return Err(AppError::Message(format!(
+            ".cube LUT file exceeds maximum allowed size ({} MB).",
+            MAX_CUBE_FILE_BYTES / (1024 * 1024)
+        )));
+    }
     let mut title = String::from("Custom LUT");
     let mut size: Option<usize> = None;
     let mut domain_min = [0.0_f32, 0.0, 0.0];
     let mut domain_max = [1.0_f32, 1.0, 1.0];
     let mut data: Vec<[f32; 3]> = Vec::new();
+    let max_entries = MAX_LUT_DIM * MAX_LUT_DIM * MAX_LUT_DIM;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -97,9 +107,9 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
             let n: usize = n_str
                 .parse()
                 .map_err(|_| AppError::Message(format!("Invalid LUT_3D_SIZE value: {n_str}")))?;
-            if !(2..=128).contains(&n) {
+            if !(2..=MAX_LUT_DIM).contains(&n) {
                 return Err(AppError::Message(format!(
-                    "LUT_3D_SIZE out of supported range (2..=128): {n}"
+                    "LUT_3D_SIZE out of supported range (2..={MAX_LUT_DIM}): {n}"
                 )));
             }
             size = Some(n);
@@ -112,26 +122,42 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
             ));
         }
         if upper.starts_with("DOMAIN_MIN") {
-            let vals: Vec<f32> = trimmed
-                .split_whitespace()
-                .skip(1)
-                .take(3)
-                .filter_map(|s| s.parse::<f32>().ok())
-                .collect();
-            if vals.len() == 3 {
-                domain_min = [vals[0], vals[1], vals[2]];
+            let raw_vals: Vec<&str> = trimmed.split_whitespace().skip(1).take(3).collect();
+            if raw_vals.len() != 3 {
+                return Err(AppError::Message(
+                    "DOMAIN_MIN must contain exactly 3 numeric values.".to_string(),
+                ));
+            }
+            for (i, s) in raw_vals.iter().enumerate() {
+                let v = s
+                    .parse::<f32>()
+                    .map_err(|_| AppError::Message(format!("Invalid DOMAIN_MIN value: {s}")))?;
+                if !v.is_finite() || !(-10.0..=10.0).contains(&v) {
+                    return Err(AppError::Message(format!(
+                        "DOMAIN_MIN value out of bounds (-10.0..=10.0): {v}"
+                    )));
+                }
+                domain_min[i] = v;
             }
             continue;
         }
         if upper.starts_with("DOMAIN_MAX") {
-            let vals: Vec<f32> = trimmed
-                .split_whitespace()
-                .skip(1)
-                .take(3)
-                .filter_map(|s| s.parse::<f32>().ok())
-                .collect();
-            if vals.len() == 3 {
-                domain_max = [vals[0], vals[1], vals[2]];
+            let raw_vals: Vec<&str> = trimmed.split_whitespace().skip(1).take(3).collect();
+            if raw_vals.len() != 3 {
+                return Err(AppError::Message(
+                    "DOMAIN_MAX must contain exactly 3 numeric values.".to_string(),
+                ));
+            }
+            for (i, s) in raw_vals.iter().enumerate() {
+                let v = s
+                    .parse::<f32>()
+                    .map_err(|_| AppError::Message(format!("Invalid DOMAIN_MAX value: {s}")))?;
+                if !v.is_finite() || !(-10.0..=10.0).contains(&v) {
+                    return Err(AppError::Message(format!(
+                        "DOMAIN_MAX value out of bounds (-10.0..=10.0): {v}"
+                    )));
+                }
+                domain_max[i] = v;
             }
             continue;
         }
@@ -144,7 +170,33 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
             continue;
         };
         if let (Ok(r), Ok(g), Ok(b)) = (rs.parse::<f32>(), gs.parse::<f32>(), bs.parse::<f32>()) {
+            if !r.is_finite()
+                || !g.is_finite()
+                || !b.is_finite()
+                || !(-2.0..=10.0).contains(&r)
+                || !(-2.0..=10.0).contains(&g)
+                || !(-2.0..=10.0).contains(&b)
+            {
+                return Err(AppError::Message(
+                    ".cube LUT contains non-finite or out-of-range RGB values (allowed: -2.0..=10.0)."
+                        .to_string(),
+                ));
+            }
+            if data.len() >= max_entries {
+                return Err(AppError::Message(format!(
+                    ".cube LUT exceeds maximum supported entry count ({max_entries})."
+                )));
+            }
             data.push([r, g, b]);
+        }
+    }
+
+    for i in 0..3 {
+        if domain_min[i] >= domain_max[i] {
+            return Err(AppError::Message(
+                "Invalid .cube LUT domain: DOMAIN_MIN must be strictly less than DOMAIN_MAX."
+                    .to_string(),
+            ));
         }
     }
 
@@ -170,6 +222,19 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
 }
 
 pub fn load_cube_file(path: &Path) -> AppResult<CubeLut3D> {
+    let meta = fs::metadata(path)
+        .map_err(|e| AppError::Message(format!("Could not read .cube LUT metadata: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::Message(
+            "Selected .cube LUT path is not a regular file.".to_string(),
+        ));
+    }
+    if meta.len() > MAX_CUBE_FILE_BYTES {
+        return Err(AppError::Message(format!(
+            ".cube LUT file exceeds maximum allowed size ({} MB).",
+            MAX_CUBE_FILE_BYTES / (1024 * 1024)
+        )));
+    }
     let raw = fs::read_to_string(path)
         .map_err(|e| AppError::Message(format!("Could not read .cube LUT file: {e}")))?;
     let mut lut = parse_cube_str(&raw)?;
@@ -563,5 +628,26 @@ mod tests {
         assert_eq!(buf[7], 128);
         assert_eq!(buf[4], buf[5]);
         assert_eq!(buf[5], buf[6]);
+    }
+
+    #[test]
+    fn parse_cube_rejects_oversize_dim_non_finite_extremes_and_bad_domain() {
+        let too_large = "LUT_3D_SIZE 66\n0 0 0\n";
+        assert!(parse_cube_str(too_large).is_err());
+
+        let legacy_128 = "LUT_3D_SIZE 128\n0 0 0\n";
+        assert!(parse_cube_str(legacy_128).is_err());
+
+        let nan_entry = "LUT_3D_SIZE 2\nNaN 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n";
+        assert!(parse_cube_str(nan_entry).is_err());
+
+        let inf_entry = "LUT_3D_SIZE 2\ninf 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n";
+        assert!(parse_cube_str(inf_entry).is_err());
+
+        let extreme = "LUT_3D_SIZE 2\n99.0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n";
+        assert!(parse_cube_str(extreme).is_err());
+
+        let bad_domain = "LUT_3D_SIZE 2\nDOMAIN_MIN 1.0 0.0 0.0\nDOMAIN_MAX 0.5 1.0 1.0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n";
+        assert!(parse_cube_str(bad_domain).is_err());
     }
 }

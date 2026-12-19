@@ -1,13 +1,40 @@
 # Build outputs
 target/
+node_modules/
+dist/
 release/
 scratch/
+*.pdb
 
-# Runtime state, logs, downloaded tools & user recordings
+# Runtime state, local configs, logs & secrets
 data/
-recordings/
-tools/
+config.json
+presets.json
+.env
+.env.*
 *.log
+
+# User recordings, photos, test media & LUT exports
+recordings/
+photos/
+*.mkv
+*.mp4
+*.mov
+*.webm
+test_*.png
+verify_*.png
+*.cube
+!assets/**/*.png
+!ui/assets/**/*.png
+
+# Downloaded or stray bundled tools
+tools/
+scrcpy.exe
+adb.exe
+ffmpeg.exe
+scrcpy-server
+AdbWinApi.dll
+AdbWinUsbApi.dll
 
 # IDE & OS metadata
 .vs/

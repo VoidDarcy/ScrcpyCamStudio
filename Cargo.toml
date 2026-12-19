@@ -1,6 +1,6 @@
 [package]
 name = "scrcpy-cam-studio"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Native standalone desktop companion for turning an Android phone into a webcam for OBS Studio via scrcpy."
 
@@ -9,7 +9,7 @@ name = "ScrcpyCamStudio"
 path = "src/main.rs"
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["custom-protocol"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "time", "fs", "macros", "net", "io-util"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
@@ -46,5 +46,6 @@ tauri-build = { version = "2", features = [] }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = true
+debug = false
 panic = "abort"

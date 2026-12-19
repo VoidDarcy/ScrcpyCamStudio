@@ -1,0 +1,5 @@
+[build]
+rustflags = [
+    "--remap-path-prefix=C:\\Users\\runneradmin=/home",
+    "--remap-path-prefix=/home/runner=/home",
+]

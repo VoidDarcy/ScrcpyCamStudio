@@ -196,13 +196,38 @@ pub fn save_config(config: &AppConfig) -> AppResult<()> {
     save_config_to(config, &config_file_path())
 }
 
-pub fn save_config_to(config: &AppConfig, path: &Path) -> AppResult<()> {
+fn write_file_atomic(path: &Path, contents: &str) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(config)?;
-    fs::write(path, json)?;
+    let tmp_name = format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        use std::io::Write as _;
+        let mut f = fs::File::create(&tmp_path)?;
+        if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+    }
     Ok(())
+}
+
+pub fn save_config_to(config: &AppConfig, path: &Path) -> AppResult<()> {
+    let json = serde_json::to_string_pretty(config)?;
+    write_file_atomic(path, &json)
 }
 
 pub fn load_custom_presets() -> Vec<PresetItem> {
@@ -223,12 +248,8 @@ pub fn save_custom_presets(presets: &[PresetItem]) -> AppResult<()> {
 }
 
 pub fn save_custom_presets_to(presets: &[PresetItem], path: &Path) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(presets)?;
-    fs::write(path, json)?;
-    Ok(())
+    write_file_atomic(path, &json)
 }
 
 pub fn list_recordings(record_dir: &str) -> Vec<RecordingFileItem> {
@@ -439,6 +460,28 @@ mod tests {
         assert_eq!(ico.len(), 22 + png_bytes.len());
         assert_eq!(&ico[..6], &[0, 0, 1, 0, 1, 0]);
         assert_eq!(&ico[22..30], b"\x89PNG\r\n\x1a\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_json_deserializes_with_defaults() {
+        let dir = unique_temp_dir("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let rec_dir = dir.join("recordings");
+        fs::write(
+            &cfg_path,
+            r#"{"has_completed_setup": true, "last_settings": {"camera_ar": "16:9", "window_title": "LegacyCam"}}"#,
+        )
+        .unwrap();
+        let loaded = load_config_from(&cfg_path, &rec_dir);
+        assert!(loaded.has_completed_setup);
+        assert_eq!(loaded.record_dir, rec_dir.to_string_lossy().into_owned());
+        assert_eq!(loaded.theme_name, "oled");
+        let s = loaded.last_settings.unwrap();
+        assert_eq!(s.camera_ar, "16:9");
+        assert_eq!(s.window_title, "LegacyCam");
+        assert!(!s.color_grade.pro_mode_enabled);
         let _ = fs::remove_dir_all(&dir);
     }
 }

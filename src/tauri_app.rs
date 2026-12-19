@@ -13,14 +13,15 @@ use crate::scrcpy_downloader::{self, DownloadProgress};
 use crate::storage;
 use base64::Engine as _;
 use chrono::Local;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -205,6 +206,7 @@ pub struct BackendState {
     pub photo_stream_mgr: PhotoStreamManager,
     pub obs_ws: ObsWsClient,
     pub dl_tx: mpsc::UnboundedSender<DownloadProgress>,
+    pub dock_notify: Arc<Notify>,
 }
 
 impl InnerState {
@@ -337,8 +339,9 @@ impl InnerState {
         } else {
             Some(self.probed_cameras.as_slice())
         };
+        let eff_settings = effective_settings_for_device(&self.settings, &self.detected_serial);
         command_builder::build_scrcpy_command(
-            &self.settings,
+            &eff_settings,
             exe,
             &self.effective_record_dir(),
             major,
@@ -504,7 +507,29 @@ fn sanitize_hex_bg(raw: &str) -> String {
     }
 }
 
-fn validate_svg_bytes(bytes: &[u8]) -> Result<(), String> {
+pub fn effective_settings_for_device(
+    settings: &StudioSettings,
+    detected_serial: &str,
+) -> StudioSettings {
+    let mut s = settings.clone();
+    if s.serial.trim().is_empty() && !detected_serial.trim().is_empty() {
+        s.serial = detected_serial.trim().to_string();
+    }
+    s
+}
+
+fn is_safe_svg_ref(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("data:image/png;")
+        || lower.starts_with("data:image/jpeg;")
+        || lower.starts_with("data:image/webp;")
+}
+
+fn sanitize_svg_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Err("Selected SVG file is empty.".to_string());
     }
@@ -517,7 +542,214 @@ fn validate_svg_bytes(bytes: &[u8]) -> Result<(), String> {
     if !lower.contains("<svg") {
         return Err("File does not appear to be a valid SVG vector image.".to_string());
     }
-    Ok(())
+    if lower.contains("<!doctype") || lower.contains("<!entity") {
+        return Err("SVG files with DOCTYPE or ENTITY declarations are not allowed.".to_string());
+    }
+
+    static RX_DANGEROUS_PAIRED: OnceLock<Vec<Option<Regex>>> = OnceLock::new();
+    static RX_DANGEROUS_SELF: OnceLock<Vec<Option<Regex>>> = OnceLock::new();
+    static RX_ANIMATE_HREF: OnceLock<Option<Regex>> = OnceLock::new();
+    static RX_IMAGE_TAG: OnceLock<Option<Regex>> = OnceLock::new();
+    static RX_USE_TAG: OnceLock<Option<Regex>> = OnceLock::new();
+    static RX_HREF_ATTR: OnceLock<Option<Regex>> = OnceLock::new();
+    static RX_EVENT_ATTR: OnceLock<Option<Regex>> = OnceLock::new();
+    static RX_CSS_URL: OnceLock<Option<Regex>> = OnceLock::new();
+
+    const BLOCKED_TAGS: [&str; 9] = [
+        "script",
+        "foreignobject",
+        "iframe",
+        "object",
+        "embed",
+        "applet",
+        "meta",
+        "link",
+        "base",
+    ];
+
+    let mut clean = text.to_string();
+
+    let paired = RX_DANGEROUS_PAIRED.get_or_init(|| {
+        BLOCKED_TAGS
+            .iter()
+            .map(|t| {
+                RegexBuilder::new(&format!(
+                    r"<(?:[a-z0-9_-]+:)?{t}\b[^>]*>[\s\S]*?</(?:[a-z0-9_-]+:)?{t}\s*>"
+                ))
+                .case_insensitive(true)
+                .build()
+                .ok()
+            })
+            .collect()
+    });
+    for rx in paired.iter().flatten() {
+        clean = rx.replace_all(&clean, "").into_owned();
+    }
+
+    let self_closing = RX_DANGEROUS_SELF.get_or_init(|| {
+        BLOCKED_TAGS
+            .iter()
+            .map(|t| {
+                RegexBuilder::new(&format!(r"<(?:[a-z0-9_-]+:)?{t}\b[^>]*/?>"))
+                    .case_insensitive(true)
+                    .build()
+                    .ok()
+            })
+            .collect()
+    });
+    for rx in self_closing.iter().flatten() {
+        clean = rx.replace_all(&clean, "").into_owned();
+    }
+
+    if let Some(rx) = RX_ANIMATE_HREF
+        .get_or_init(|| {
+            RegexBuilder::new(
+                r#"<(?:[a-z0-9_-]+:)?(?:animate|animatetransform|set)\b[^>]*\battributename\s*=\s*(?:"(?:xlink:)?href"|'(?:xlink:)?href'|(?:xlink:)?href)[^>]*?(?:/>|>[\s\S]*?</(?:[a-z0-9_-]+:)?(?:animate|animatetransform|set)\s*>)"#,
+            )
+            .case_insensitive(true)
+            .build()
+            .ok()
+        })
+        .as_ref()
+    {
+        clean = rx.replace_all(&clean, "").into_owned();
+    }
+
+    let rx_href = RX_HREF_ATTR
+        .get_or_init(|| {
+            RegexBuilder::new(
+                r#"(?P<prefix>\s+(?:xlink:href|href|src|formaction|action)\s*=\s*)(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<uq>[^\s>]+))"#,
+            )
+            .case_insensitive(true)
+            .build()
+            .ok()
+        })
+        .as_ref();
+
+    if let Some(rx_img) = RX_IMAGE_TAG
+        .get_or_init(|| {
+            RegexBuilder::new(
+                r"<(?:[a-z0-9_-]+:)?image\b[^>]*(?:/>|>[\s\S]*?</(?:[a-z0-9_-]+:)?image\s*>)",
+            )
+            .case_insensitive(true)
+            .build()
+            .ok()
+        })
+        .as_ref()
+    {
+        clean = rx_img
+            .replace_all(&clean, |caps: &regex::Captures<'_>| {
+                let tag = caps.get(0).map_or("", |m| m.as_str());
+                let Some(hrx) = rx_href else {
+                    return String::new();
+                };
+                for hcap in hrx.captures_iter(tag) {
+                    let val = hcap
+                        .name("dq")
+                        .or_else(|| hcap.name("sq"))
+                        .or_else(|| hcap.name("uq"))
+                        .map_or("", |m| m.as_str());
+                    if !is_safe_svg_ref(val) {
+                        return String::new();
+                    }
+                }
+                tag.to_string()
+            })
+            .into_owned();
+    }
+
+    if let Some(rx_use) = RX_USE_TAG
+        .get_or_init(|| {
+            RegexBuilder::new(
+                r"<(?:[a-z0-9_-]+:)?use\b[^>]*(?:/>|>[\s\S]*?</(?:[a-z0-9_-]+:)?use\s*>)",
+            )
+            .case_insensitive(true)
+            .build()
+            .ok()
+        })
+        .as_ref()
+    {
+        clean = rx_use
+            .replace_all(&clean, |caps: &regex::Captures<'_>| {
+                let tag = caps.get(0).map_or("", |m| m.as_str());
+                let Some(hrx) = rx_href else {
+                    return String::new();
+                };
+                for hcap in hrx.captures_iter(tag) {
+                    let val = hcap
+                        .name("dq")
+                        .or_else(|| hcap.name("sq"))
+                        .or_else(|| hcap.name("uq"))
+                        .map_or("", |m| m.as_str())
+                        .trim();
+                    if !val.is_empty() && !val.starts_with('#') {
+                        return String::new();
+                    }
+                }
+                tag.to_string()
+            })
+            .into_owned();
+    }
+
+    if let Some(rx_ev) = RX_EVENT_ATTR
+        .get_or_init(|| {
+            RegexBuilder::new(r#"\s+on[a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .as_ref()
+    {
+        clean = rx_ev.replace_all(&clean, "").into_owned();
+    }
+
+    if let Some(hrx) = rx_href {
+        clean = hrx
+            .replace_all(&clean, |caps: &regex::Captures<'_>| {
+                let val = caps
+                    .name("dq")
+                    .or_else(|| caps.name("sq"))
+                    .or_else(|| caps.name("uq"))
+                    .map_or("", |m| m.as_str());
+                if is_safe_svg_ref(val) {
+                    caps.get(0).map_or("", |m| m.as_str()).to_string()
+                } else {
+                    String::new()
+                }
+            })
+            .into_owned();
+    }
+
+    if let Some(rx_url) = RX_CSS_URL
+        .get_or_init(|| {
+            RegexBuilder::new(r#"url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)"#)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .as_ref()
+    {
+        clean = rx_url
+            .replace_all(&clean, |caps: &regex::Captures<'_>| {
+                let target = caps
+                    .get(1)
+                    .or_else(|| caps.get(2))
+                    .or_else(|| caps.get(3))
+                    .map_or("", |m| m.as_str())
+                    .trim();
+                if is_safe_svg_ref(target) {
+                    caps.get(0).map_or("", |m| m.as_str()).to_string()
+                } else {
+                    "none".to_string()
+                }
+            })
+            .into_owned();
+    }
+
+    if !clean.to_ascii_lowercase().contains("<svg") {
+        return Err("SVG content was invalid after security sanitization.".to_string());
+    }
+    Ok(clean.into_bytes())
 }
 
 fn build_preview_customization(
@@ -529,8 +761,8 @@ fn build_preview_customization(
     if !path_str.is_empty() {
         let p = PathBuf::from(path_str);
         if let Ok(bytes) = std::fs::read(&p) {
-            if validate_svg_bytes(&bytes).is_ok() {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            if let Ok(sanitized) = sanitize_svg_bytes(&bytes) {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&sanitized);
                 let name = if config.custom_preview_name.trim().is_empty() {
                     p.file_name()
                         .and_then(|n| n.to_str())
@@ -626,7 +858,12 @@ pub fn load_custom_mascot_data_url() -> Option<String> {
     custom_images.sort_by(|a, b| a.0.cmp(&b.0));
     let (path, mime) = custom_images.first()?;
     let bytes = std::fs::read(path).ok()?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let safe_bytes = if *mime == "image/svg+xml" {
+        sanitize_svg_bytes(&bytes).ok()?
+    } else {
+        bytes
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(safe_bytes);
     Some(format!("data:{mime};base64,{b64}"))
 }
 
@@ -801,7 +1038,7 @@ async fn apply_devices_update(
             (
                 do_probe,
                 new_serial,
-                g.settings.clone(),
+                effective_settings_for_device(&g.settings, &g.detected_serial),
                 g.binaries.clone(),
                 changed,
             )
@@ -1113,7 +1350,10 @@ mod commands {
     ) -> Result<ProbeResult, String> {
         let (s, b) = {
             let g = state.inner.lock().await;
-            (g.settings.clone(), g.binaries.clone())
+            (
+                effective_settings_for_device(&g.settings, &g.detected_serial),
+                g.binaries.clone(),
+            )
         };
         let res = process_controller::probe_device_full(&s, &b).await;
         let mut g = state.inner.lock().await;
@@ -1154,7 +1394,7 @@ mod commands {
         let (mut s, mut b, rec_dir, cams, without_obs) = {
             let mut g = state.inner.lock().await;
             g.save_config_quiet();
-            let s = g.settings.clone();
+            let s = effective_settings_for_device(&g.settings, &g.detected_serial);
             if s.camera_mode == CameraMode::Photo && !skip_obs && s.auto_open_obs {
                 let err = "Photo Mode only works when launching camera without OBS. Click Start Camera instead.".to_string();
                 let entry = g.push_log("warn", err.clone());
@@ -1368,6 +1608,7 @@ mod commands {
             g.stage_visible = visible;
         }
         sync_dock_now(&app, &state).await;
+        state.dock_notify.notify_one();
         Ok(())
     }
 
@@ -1383,6 +1624,7 @@ mod commands {
             g.save_config_quiet();
         }
         sync_dock_now(&app, &state).await;
+        state.dock_notify.notify_one();
         Ok(())
     }
 
@@ -1849,10 +2091,10 @@ mod commands {
             .to_string();
         let bytes = std::fs::read(&src_path)
             .map_err(|e| format!("Could not read selected SVG file: {e}"))?;
-        validate_svg_bytes(&bytes)?;
+        let sanitized = sanitize_svg_bytes(&bytes)?;
 
         let dest = storage::custom_preview_svg_file();
-        std::fs::write(&dest, &bytes)
+        std::fs::write(&dest, &sanitized)
             .map_err(|e| format!("Could not save custom preview SVG: {e}"))?;
 
         let mut g = state.inner.lock().await;
@@ -1876,8 +2118,7 @@ mod commands {
         file_name: String,
         svg_content: String,
     ) -> Result<PreviewCustomizationPayload, String> {
-        let bytes = svg_content.as_bytes();
-        validate_svg_bytes(bytes)?;
+        let sanitized = sanitize_svg_bytes(svg_content.as_bytes())?;
         let clean_name = if file_name.trim().is_empty() {
             "custom_preview.svg".to_string()
         } else {
@@ -1887,7 +2128,7 @@ mod commands {
         let mut g = state.inner.lock().await;
         if g.tour_dir.is_none() {
             let dest = storage::custom_preview_svg_file();
-            std::fs::write(&dest, bytes)
+            std::fs::write(&dest, &sanitized)
                 .map_err(|e| format!("Could not save custom preview SVG: {e}"))?;
             g.config.custom_preview_svg_path = dest.to_string_lossy().into_owned();
             g.config.custom_preview_name = clean_name.clone();
@@ -1901,7 +2142,7 @@ mod commands {
             let _ = app.emit("studio://log", &entry);
             Ok(payload)
         } else {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&sanitized);
             Ok(PreviewCustomizationPayload {
                 has_custom_preview: true,
                 custom_preview_name: clean_name,
@@ -2087,8 +2328,16 @@ mod commands {
         state: tauri::State<'_, BackendState>,
         path: String,
     ) -> Result<Vec<RecordingFileItem>, String> {
-        let _ = std::fs::remove_file(&path);
         let dir = { state.inner.lock().await.effective_record_dir() };
+        let canon_dir = std::fs::canonicalize(&dir)
+            .map_err(|e| format!("Could not resolve recordings folder: {e}"))?;
+        let canon_file = std::fs::canonicalize(&path)
+            .map_err(|_| "Recording file does not exist.".to_string())?;
+        if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+            return Err("Refused to delete file outside the recordings folder.".to_string());
+        }
+        std::fs::remove_file(&canon_file)
+            .map_err(|e| format!("Could not delete recording: {e}"))?;
         let list = tokio::task::spawn_blocking(move || storage::list_recordings(&dir))
             .await
             .unwrap_or_default();
@@ -2442,7 +2691,11 @@ mod commands {
     ) -> Result<String, String> {
         let cmd = { state.inner.lock().await.build_command_preview() };
         let path = storage::data_dir().join("Launch_Scrcpy_Camera.bat");
-        let body = format!("@echo off\r\n{}\r\n", cmd.full_command_line);
+        let safe_line = cmd
+            .full_command_line
+            .replace(['\r', '\n'], " ")
+            .replace('%', "%%");
+        let body = format!("@echo off\r\n{safe_line}\r\n");
         std::fs::write(&path, body).map_err(|e| e.to_string())?;
         let out = path.to_string_lossy().into_owned();
         let mut g = state.inner.lock().await;
@@ -2555,6 +2808,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
     let scrcpy_mgr = ScrcpyManager::new(sess_tx);
     let photo_stream_mgr = PhotoStreamManager::new(photo_tx);
     let obs_ws = ObsWsClient::new(obs_tx);
+    let dock_notify = Arc::new(Notify::new());
     let inner = Arc::new(Mutex::new(InnerState::new(tour_dir)));
     let backend = BackendState {
         inner,
@@ -2562,6 +2816,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
         photo_stream_mgr,
         obs_ws,
         dl_tx,
+        dock_notify,
     };
 
     let backend_setup = backend.clone();
@@ -2643,6 +2898,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                         }
                         SessionEvent::CameraWindowDetected(Some(_)) => {
                             sync_dock_now(&h_sess, &st_sess).await;
+                            st_sess.dock_notify.notify_one();
                         }
                         SessionEvent::CameraWindowDetected(None) => {
                             platform::clear_host_dock_lock();
@@ -2749,16 +3005,18 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                 }
             });
 
-            // Lightweight active-only dock drift guard (0 Win32 calls when idle)
+            // Notification-gated dock drift guard (0 idle wakeups when undocked)
             let st_dock = backend_setup.clone();
             let h_dock = handle.clone();
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_millis(200));
-                interval.tick().await;
                 loop {
-                    interval.tick().await;
-                    if st_dock.scrcpy_mgr.docked_hwnd_and_geom().await.is_some() {
+                    st_dock.dock_notify.notified().await;
+                    loop {
+                        if st_dock.scrcpy_mgr.docked_hwnd_and_geom().await.is_none() {
+                            break;
+                        }
                         sync_dock_now(&h_dock, &st_dock).await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
             });
@@ -2827,19 +3085,35 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     apply_devices_update(&h_boot, &st_boot, devs, true).await;
                 }
 
-                let mut interval = tokio::time::interval(Duration::from_secs(4));
-                interval.tick().await;
+                let mut backoff_secs: u64 = 2;
                 loop {
-                    interval.tick().await;
-                    let (running, adb) = {
-                        let g = st_boot.inner.lock().await;
-                        (g.is_running, g.binaries.adb_path.clone())
-                    };
-                    if !running && !adb.trim().is_empty() {
-                        if let Ok(devs) = process_controller::scan_adb_devices(&adb).await {
-                            apply_devices_update(&h_boot, &st_boot, devs, true).await;
-                        }
+                    let adb = { st_boot.inner.lock().await.binaries.adb_path.clone() };
+                    if adb.trim().is_empty() {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
                     }
+                    let h_ev = h_boot.clone();
+                    let st_ev = st_boot.clone();
+                    let res = process_controller::track_adb_devices_once(&adb, |devs| {
+                        backoff_secs = 2;
+                        let h_inner = h_ev.clone();
+                        let st_inner = st_ev.clone();
+                        async move {
+                            let running = st_inner.inner.lock().await.is_running;
+                            if !running {
+                                apply_devices_update(&h_inner, &st_inner, devs, true).await;
+                            }
+                        }
+                    })
+                    .await;
+                    let _ = res;
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    backoff_secs = match backoff_secs {
+                        0..=2 => 4,
+                        3..=4 => 8,
+                        5..=8 => 15,
+                        _ => 30,
+                    };
                 }
             });
 
@@ -2861,11 +3135,13 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     );
                     tauri::async_runtime::spawn(async move {
                         sync_dock_now(&h, &st).await;
+                        st.dock_notify.notify_one();
                     });
                 }
                 WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
                     tauri::async_runtime::spawn(async move {
                         sync_dock_now(&h, &st).await;
+                        st.dock_notify.notify_one();
                     });
                 }
                 WindowEvent::CloseRequested { .. } => {
@@ -3019,5 +3295,40 @@ mod tests {
         };
         platform::update_host_dock_lock(0, geom, Some((10, 20, 400, 250)), true);
         platform::clear_host_dock_lock();
+    }
+
+    #[test]
+    fn sanitize_svg_strips_dangerous_tags_handlers_and_external_refs() {
+        let dirty = br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>evil()</script><foreignObject><div onclick="x()">hi</div></foreignObject><image href="https://evil.example/a.png"/><image xlink:href="data:image/png;base64,AA=="/><use href="https://evil.example/s.svg#x"/><a href="javascript:alert(2)"><rect fill="url(https://evil.example/p)" width="10" height="10"/></a><animate attributeName="href" to="javascript:alert(3)"/></svg>"#;
+        let out = String::from_utf8(sanitize_svg_bytes(dirty).unwrap()).unwrap();
+        let lower = out.to_ascii_lowercase();
+        assert!(lower.contains("<svg"));
+        assert!(!lower.contains("<script"));
+        assert!(!lower.contains("<foreignobject"));
+        assert!(!lower.contains("onload="));
+        assert!(!lower.contains("onclick="));
+        assert!(!lower.contains("javascript:"));
+        assert!(!lower.contains("https://evil.example"));
+        assert!(!lower.contains("<animate"));
+        assert!(lower.contains("data:image/png;base64,aa=="));
+
+        assert!(sanitize_svg_bytes(
+            b"<!DOCTYPE svg [<!ENTITY xxe SYSTEM 'file:///etc/passwd'>]><svg>&xxe;</svg>"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn effective_settings_for_device_prefers_explicit_then_detected_serial() {
+        let base = StudioSettings::default();
+        let auto = effective_settings_for_device(&base, "SER-123");
+        assert_eq!(auto.serial, "SER-123");
+
+        let explicit = StudioSettings {
+            serial: "PINNED-999".to_string(),
+            ..StudioSettings::default()
+        };
+        let kept = effective_settings_for_device(&explicit, "SER-123");
+        assert_eq!(kept.serial, "PINNED-999");
     }
 }

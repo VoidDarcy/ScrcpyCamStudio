@@ -15,11 +15,40 @@ A standalone, zero-install-overhead desktop studio app built with a shared **Rus
 - **8-bit SDR Enforced & Crash-Safe Recording**: Locks H.264 (`profile=8`) / H.265 (`profile=1`) to 8-bit SDR, plus optional simultaneous MKV/MP4 capture and lossless FFmpeg YouTube `+faststart` optimization.
 - **Drop-In Branding**: Swap `assets/mascot/default.svg` or `assets/app.ico` / `assets/app_icon_512.png` directly without touching UI code.
 
+## Prerequisites
+
+- **Windows 10 / 11 (64-bit)** with the built-in **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and modern Windows 10).
+- **Android 12 or newer** on your phone (required by `scrcpy` camera mode / `--video-source=camera`).
+- **USB Debugging enabled** on your phone (*Settings → Developer options → USB debugging*), connected via a data-capable USB cable (or ADB over Wi-Fi).
+- **OBS Studio (optional, for OBS pairing)** with **OBS WebSocket v5** enabled (*Tools → WebSocket Server Settings → Enable WebSocket server*, default host `127.0.0.1` and port `4455`).
+
+## Install Options, Storage & First-Run Security
+
+- **`ScrcpyCamStudio-*-Setup.exe` (Recommended):** 1-click per-user installer that installs to `%LOCALAPPDATA%\Programs\Scrcpy Cam Studio`, adds Start Menu and Desktop shortcuts, and can be cleanly removed via **Windows Settings → Apps → Installed apps**.
+- **`ScrcpyCamStudio-*-Portable.exe`:** Single standalone executable with zero extraction folders; delete the `.exe` whenever you want to remove it.
+- **Shared Storage Paths:** Both builds store settings and assets under `%LOCALAPPDATA%\ScrcpyCamStudio\` (`data\config.json`, `data\presets.json`, `tools\scrcpy\`, `luts\`, `preview\`). Recordings default to `Videos\ScrcpyCamStudio` and captured photos to `Pictures\ScrcpyCamStudio`.
+- **Automatic `scrcpy` Provisioning:** On first launch (when `scrcpy` is not already installed), the app makes an HTTPS request to the official `Genymobile/scrcpy` GitHub release endpoint, verifies the archive size and SHA-256 checksum (when published), and extracts it safely into `%LOCALAPPDATA%\ScrcpyCamStudio\tools\scrcpy`. If GitHub's unauthenticated API rate limit (60 req/hr) is hit, it automatically falls back to a direct HTTPS release redirect.
+- **Windows SmartScreen Notice:** Because community builds are unsigned, Windows Defender SmartScreen may display *"Windows protected your PC"* on first run. After confirming you downloaded the binary from the official GitHub Releases page, click **More info → Run anyway**.
+
+## Troubleshooting FAQ
+
+- **`device unauthorized`:** Unlock your phone screen, disconnect/reconnect USB, and tap **Allow** on the *"Allow USB debugging?"* prompt (optionally check *Always allow from this computer*).
+- **Camera busy or locked by another app:** Close the phone's Camera app, video call apps, or any previous `scrcpy` window so Android releases the camera sensor, then relaunch.
+- **Unsupported camera resolution or FPS:** Use **Probe Phone** in Studio to read exact lens resolutions and FPS ranges; Studio automatically steps down unsupported sizes (e.g., `4K` → `1080p`), clamps FPS, applies 8px-aligned `--crop`, and falls back to safe mode if a lens rejects launch flags.
+- **OBS WebSocket connection refused:** Confirm OBS Studio is running, **Enable WebSocket server** is checked in *Tools → WebSocket Server Settings*, the port matches (default `4455`), and localhost (`127.0.0.1`) is not blocked by a firewall.
+- **Windows SmartScreen warning:** Unsigned `.exe` releases trigger SmartScreen until trusted locally. Click **More info → Run anyway** or build from source below.
+
 ## Building from Source
 
-Requires the **Rust toolchain** (`1.80+`, `stable-x86_64-pc-windows-msvc` on Windows):
+Requires the **Rust toolchain** (`1.80+`, `stable-x86_64-pc-windows-msvc` or GNU toolchain on Windows):
 
 ```powershell
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+  "--remap-path-prefix=$env:USERPROFILE=/home",
+  "--remap-path-prefix=$cargoHome=/cargo",
+  "--remap-path-prefix=$PWD=/workspace"
+) -join [char]0x1f
 cargo build --release
 ```
 

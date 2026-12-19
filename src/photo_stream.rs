@@ -619,6 +619,7 @@ impl PhotoStreamManager {
         .await?;
 
         let mut cmd = Command::new(adb_path);
+        cmd.kill_on_drop(true);
         for a in device_args {
             cmd.arg(a);
         }
@@ -628,7 +629,14 @@ impl PhotoStreamManager {
         cmd.arg("/");
         cmd.arg("com.genymobile.scrcpy.Server");
         for a in &server_args {
-            cmd.arg(a);
+            let safe = match sanitize_server_arg(a) {
+                Ok(v) => v,
+                Err(msg) => {
+                    remove_adb_forward(adb_path, device_args, forward_port).await;
+                    return Err(msg);
+                }
+            };
+            cmd.arg(safe);
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         platform::configure_no_window(&mut cmd);
@@ -816,12 +824,31 @@ fn build_adb_device_args(s: &StudioSettings) -> Vec<String> {
     }
 }
 
+fn sanitize_server_arg(arg: &str) -> Result<&str, String> {
+    if arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_ascii_whitespace()
+                || c == '\0'
+                || matches!(
+                    c,
+                    ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\'' | '"'
+                )
+        })
+    {
+        return Err(format!(
+            "Refused unsafe character in scrcpy-server argument: {arg}"
+        ));
+    }
+    Ok(arg)
+}
+
 async fn run_adb_simple(
     adb_path: &str,
     device_args: &[String],
     args: &[&str],
 ) -> Result<(), String> {
     let mut cmd = Command::new(adb_path);
+    cmd.kill_on_drop(true);
     for a in device_args {
         cmd.arg(a);
     }
@@ -937,5 +964,16 @@ mod tests {
         assert!(args.contains(&"raw_stream=true".to_string()));
         assert!(args.contains(&"audio=false".to_string()));
         assert!(args.contains(&"control=false".to_string()));
+    }
+
+    #[test]
+    fn sanitize_server_arg_rejects_shell_metacharacters() {
+        assert!(sanitize_server_arg("camera_size=1920x1080").is_ok());
+        assert!(sanitize_server_arg("crop=1080:1080:0:0").is_ok());
+        assert!(sanitize_server_arg("5.1;rm").is_err());
+        assert!(sanitize_server_arg("$(id)").is_err());
+        assert!(sanitize_server_arg("a b").is_err());
+        assert!(sanitize_server_arg("a\nb").is_err());
+        assert!(sanitize_server_arg("a|b").is_err());
     }
 }

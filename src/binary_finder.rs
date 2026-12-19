@@ -283,7 +283,7 @@ async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
     static RX_VER: OnceLock<Option<Regex>> = OnceLock::new();
 
     let mut cmd = Command::new(scrcpy_path);
-    cmd.arg("--version");
+    cmd.arg("--version").kill_on_drop(true);
     platform::configure_no_window(&mut cmd);
 
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_millis(3500), cmd.output()).await
