@@ -1,0 +1,444 @@
+use crate::error::AppResult;
+use crate::models::{AppConfig, PhotoFileItem, PresetItem, RecordingFileItem};
+use chrono::{DateTime, Local};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn app_root_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn app_data_root() -> PathBuf {
+    dirs::data_local_dir()
+        .map(|d| d.join("ScrcpyCamStudio"))
+        .unwrap_or_else(app_root_dir)
+}
+
+pub fn data_dir() -> PathBuf {
+    let dir = app_data_root().join("data");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn default_recordings_dir() -> PathBuf {
+    let dir = dirs::video_dir()
+        .map(|d| d.join("ScrcpyCamStudio"))
+        .unwrap_or_else(|| app_data_root().join("recordings"));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn default_photos_dir() -> PathBuf {
+    let dir = dirs::picture_dir()
+        .map(|d| d.join("ScrcpyCamStudio"))
+        .unwrap_or_else(|| app_data_root().join("photos"));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn default_tools_dir() -> PathBuf {
+    let dir = app_data_root().join("tools").join("scrcpy");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn luts_dir() -> PathBuf {
+    let dir = app_data_root().join("luts");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn preview_dir() -> PathBuf {
+    let dir = app_data_root().join("preview");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn custom_preview_svg_file() -> PathBuf {
+    preview_dir().join("custom_preview.svg")
+}
+
+pub fn custom_app_icon_png_file() -> PathBuf {
+    preview_dir().join("custom_app_icon.png")
+}
+
+pub fn custom_app_icon_ico_file() -> PathBuf {
+    preview_dir().join("custom_app_icon.ico")
+}
+
+/// Decodes an 8-bit PNG byte slice into packed RGBA8 pixels `(rgba, width, height)`.
+pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("Invalid PNG icon header: {e}"))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("Could not decode PNG icon frame: {e}"))?;
+    let bytes = &buf[..info.buffer_size()];
+    let w = info.width;
+    let h = info.height;
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for chunk in bytes.as_chunks::<3>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for chunk in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for &g in bytes {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        other => {
+            return Err(format!("Unsupported PNG color type for icon: {other:?}"));
+        }
+    };
+    Ok((rgba, w, h))
+}
+
+/// Writes a single-image Windows `.ico` wrapping a PNG payload (standard Vista+ PNG-in-ICO format).
+pub fn write_single_png_ico(
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    out_path: &Path,
+) -> Result<(), String> {
+    if png_bytes.is_empty() {
+        return Err("PNG payload is empty.".to_string());
+    }
+    let payload_len = u32::try_from(png_bytes.len())
+        .map_err(|_| "Icon PNG is too large for .ico.".to_string())?;
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Could not create icon directory: {e}"))?;
+    }
+    let w_byte = if width >= 256 {
+        0u8
+    } else {
+        u8::try_from(width).unwrap_or(0)
+    };
+    let h_byte = if height >= 256 {
+        0u8
+    } else {
+        u8::try_from(height).unwrap_or(0)
+    };
+
+    let mut ico = Vec::with_capacity(22 + png_bytes.len());
+    // ICONDIR (6 bytes)
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (icon)
+    ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+                                                // ICONDIRENTRY (16 bytes)
+    ico.push(w_byte);
+    ico.push(h_byte);
+    ico.push(0); // color count
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // color planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+    ico.extend_from_slice(&payload_len.to_le_bytes()); // size in bytes
+    ico.extend_from_slice(&22u32.to_le_bytes()); // offset (6 + 16)
+    ico.extend_from_slice(png_bytes);
+
+    fs::write(out_path, ico).map_err(|e| format!("Could not write .ico file: {e}"))
+}
+
+pub fn config_file_path() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+pub fn presets_file_path() -> PathBuf {
+    data_dir().join("presets.json")
+}
+
+pub fn load_config() -> AppConfig {
+    load_config_from(&config_file_path(), &default_recordings_dir())
+}
+
+pub fn load_config_from(path: &Path, fallback_record_dir: &Path) -> AppConfig {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+            if cfg.record_dir.trim().is_empty() {
+                cfg.record_dir = fallback_record_dir.to_string_lossy().into_owned();
+            }
+            if cfg.theme_name.trim().is_empty() {
+                cfg.theme_name = "oled".to_string();
+            }
+            return cfg;
+        }
+    }
+
+    AppConfig {
+        record_dir: fallback_record_dir.to_string_lossy().into_owned(),
+        theme_name: "oled".to_string(),
+        ..AppConfig::default()
+    }
+}
+
+pub fn save_config(config: &AppConfig) -> AppResult<()> {
+    save_config_to(config, &config_file_path())
+}
+
+pub fn save_config_to(config: &AppConfig, path: &Path) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(config)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn load_custom_presets() -> Vec<PresetItem> {
+    load_custom_presets_from(&presets_file_path())
+}
+
+pub fn load_custom_presets_from(path: &Path) -> Vec<PresetItem> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(list) = serde_json::from_str::<Vec<PresetItem>>(&raw) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+pub fn save_custom_presets(presets: &[PresetItem]) -> AppResult<()> {
+    save_custom_presets_to(presets, &presets_file_path())
+}
+
+pub fn save_custom_presets_to(presets: &[PresetItem], path: &Path) -> AppResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(presets)?;
+    fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn list_recordings(record_dir: &str) -> Vec<RecordingFileItem> {
+    let dir = if record_dir.trim().is_empty() {
+        default_recordings_dir()
+    } else {
+        PathBuf::from(record_dir.trim())
+    };
+
+    let mut items = Vec::new();
+    let _ = fs::create_dir_all(&dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return items;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified: DateTime<Local> = meta
+            .modified()
+            .map(DateTime::<Local>::from)
+            .unwrap_or_else(|_| Local::now());
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        items.push(RecordingFileItem {
+            name,
+            full_path: path.to_string_lossy().into_owned(),
+            extension: ext,
+            size_bytes: meta.len(),
+            modified_at: modified,
+        });
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
+    items
+}
+
+fn read_png_dimensions(path: &Path) -> (u32, u32) {
+    let Ok(file) = fs::File::open(path) else {
+        return (0, 0);
+    };
+    let mut header = [0u8; 24];
+    use std::io::Read as _;
+    let mut reader = std::io::BufReader::new(file);
+    if reader.read_exact(&mut header).is_err() {
+        return (0, 0);
+    }
+    if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
+        return (0, 0);
+    }
+    let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    (w, h)
+}
+
+pub fn list_photos(photo_dir: &Path) -> Vec<PhotoFileItem> {
+    let mut items = Vec::new();
+    let _ = fs::create_dir_all(photo_dir);
+    let Ok(entries) = fs::read_dir(photo_dir) else {
+        return items;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified: DateTime<Local> = meta
+            .modified()
+            .map(DateTime::<Local>::from)
+            .unwrap_or_else(|_| Local::now());
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let (width, height) = if ext == "png" {
+            read_png_dimensions(&path)
+        } else {
+            (0, 0)
+        };
+        items.push(PhotoFileItem {
+            name,
+            full_path: path.to_string_lossy().into_owned(),
+            extension: ext,
+            width,
+            height,
+            size_bytes: meta.len(),
+            modified_at: modified,
+        });
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::StudioSettings;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("scrcpy_studio_test_{label}_{nanos}"))
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let dir = unique_temp_dir("cfg");
+        let cfg_path = dir.join("config.json");
+        let rec_dir = dir.join("recordings");
+        let cfg = AppConfig {
+            has_completed_setup: true,
+            last_settings: Some(StudioSettings::default()),
+            record_dir: rec_dir.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+
+        save_config_to(&cfg, &cfg_path).unwrap();
+        let loaded = load_config_from(&cfg_path, &rec_dir);
+        assert!(loaded.has_completed_setup);
+        let settings = loaded.last_settings.unwrap();
+        assert_eq!(settings.window_title, "ScrcpyCam-OBS");
+        assert_eq!(settings.camera_ar, "16:10");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_storage_paths_live_in_dedicated_app_folder() {
+        let data = app_data_root();
+        assert!(data.ends_with("ScrcpyCamStudio"));
+        assert!(default_tools_dir()
+            .ends_with(Path::new("ScrcpyCamStudio").join("tools").join("scrcpy")));
+        assert!(default_recordings_dir().ends_with("ScrcpyCamStudio"));
+        assert!(default_photos_dir().ends_with("ScrcpyCamStudio"));
+    }
+
+    #[test]
+    fn list_photos_filters_and_reads_png_dimensions() {
+        let dir = unique_temp_dir("photos");
+        fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("Photo_test.png");
+        let file = fs::File::create(&png_path).unwrap();
+        let mut enc = png::Encoder::new(file, 4, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[255u8; 4 * 2 * 4]).unwrap();
+
+        fs::write(dir.join("ignore.txt"), b"skip").unwrap();
+        let items = list_photos(&dir);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].width, 4);
+        assert_eq!(items[0].height, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_png_rgba_and_write_ico_round_trip() {
+        let dir = unique_temp_dir("ico");
+        fs::create_dir_all(&dir).unwrap();
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[128u8; 4 * 4 * 4]).unwrap();
+        }
+        let (rgba, w, h) = decode_png_rgba(&png_bytes).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(rgba.len(), 64);
+
+        let ico_path = dir.join("test.ico");
+        write_single_png_ico(&png_bytes, w, h, &ico_path).unwrap();
+        let ico = fs::read(&ico_path).unwrap();
+        assert_eq!(ico.len(), 22 + png_bytes.len());
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(&ico[22..30], b"\x89PNG\r\n\x1a\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,149 @@
+name: Build & Publish Standalone Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+        type: string
+      prerelease:
+        description: 'Mark as pre-release?'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Resolve release tag & pre-release flag
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+            $pre = if ("${{ inputs.prerelease }}" -eq "true") { "true" } else { "false" }
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+            $pre = if ($tag -match '-') { "true" } else { "false" }
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag cannot be empty."
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IS_PRERELEASE=$pre" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Format, lint & test
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build standalone Windows release
+        run: cargo build --release
+
+      - name: Verify self-test on compiled binary
+        run: |
+          $p = Start-Process -FilePath "target\release\ScrcpyCamStudio.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) {
+            throw "Self-test failed with exit code $($p.ExitCode)."
+          }
+
+      - name: Build Windows Installer & Portable Single EXE
+        run: |
+          $releaseDir = Join-Path $PWD "release"
+          Remove-Item -Recurse -Force $releaseDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
+
+          $tag = $env:RELEASE_TAG
+          $ver = ($tag -replace '^v', '') -replace '-.*$', ''
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.0" }
+
+          $portableName = "ScrcpyCamStudio-$tag-Portable.exe"
+          $portablePath = Join-Path $releaseDir $portableName
+          Copy-Item -Force "target\release\ScrcpyCamStudio.exe" $portablePath
+
+          $setupBase = "ScrcpyCamStudio-$tag-Setup"
+          $setupName = "$setupBase.exe"
+          $setupPath = Join-Path $releaseDir $setupName
+
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) { $iscc = $defaultIscc }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          & $iscc "/DMyAppVersion=$ver" "/O$releaseDir" "/F$setupBase" "installer\ScrcpyCamStudio.iss"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setupPath)) {
+            throw "Inno Setup compiler failed with exit code $LASTEXITCODE."
+          }
+
+          "PORTABLE_PATH=$portablePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SETUP_PATH=$setupPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScrcpyCamStudio-${{ env.RELEASE_TAG }}
+          path: release/*.exe
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $setupPath = $env:SETUP_PATH
+          $portablePath = $env:PORTABLE_PATH
+          $notes = @"
+          ### Quick Install (Works out of the box — no .NET or preinstalled scrcpy required)
+          - **1-Click Windows Installer (Recommended):** Download and run ``$(Split-Path -Leaf $setupPath)`` for Start Menu & Desktop shortcuts.
+          - **Standalone Portable App:** Or download ``$(Split-Path -Leaf $portablePath)`` directly — single ``.exe``, zero folders to extract.
+          - Official ``scrcpy`` downloads automatically on first use if not already installed on your PC.
+          - Includes **Pro Color Grade** (WebGL2 preview, 3-way wheels, ``.cube`` 3D LUTs, OBS sync, interactive 3D layer stack), **Standalone Photos Mode** (fullscreen WebCodecs viewfinder), and **Custom SVG Preview Canvas** with optional app-icon sync.
+          "@
+
+          gh release view "$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" "$setupPath" "$portablePath" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+            if ($env:IS_PRERELEASE -ne "true") {
+              gh release edit "$tag" --prerelease=false --latest
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+            }
+          } else {
+            $ghArgs = @(
+              "release", "create", $tag, $setupPath, $portablePath,
+              "--title", "Scrcpy Cam Studio $tag",
+              "--notes", $notes,
+              "--target", $env:GITHUB_SHA
+            )
+            if ($env:IS_PRERELEASE -eq "true") {
+              $ghArgs += "--prerelease"
+            } else {
+              $ghArgs += "--latest"
+            }
+            & gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }

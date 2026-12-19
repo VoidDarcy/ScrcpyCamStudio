@@ -1,0 +1,17 @@
+# Build outputs
+target/
+release/
+scratch/
+
+# Runtime state, logs, downloaded tools & user recordings
+data/
+recordings/
+tools/
+*.log
+
+# IDE & OS metadata
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini
+.DS_Store

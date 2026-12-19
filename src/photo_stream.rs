@@ -1,0 +1,941 @@
+use crate::command_builder;
+use crate::models::{CameraInfo, ResolvedBinaries, StudioSettings};
+use crate::platform;
+use futures_util::SinkExt;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::Message;
+
+static SCID_COUNTER: AtomicU64 = AtomicU64::new(0x1020_3040);
+
+#[derive(Debug, Clone)]
+pub enum PhotoStreamEvent {
+    Log { level: String, message: String },
+    StateChanged { running: bool, ws_url: String },
+}
+
+/// Streaming H.264 Annex-B parser that reassembles complete Access Units
+/// from `scrcpy-server --raw-stream` TCP chunks and prepends SPS/PPS before
+/// every IDR keyframe so `VideoDecoder` can start/recover cleanly.
+#[derive(Debug)]
+pub struct AnnexBAssembler {
+    buf: Vec<u8>,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+    codec_triple: [u8; 3],
+    pending_au: Vec<u8>,
+    pending_is_key: bool,
+    frame_index: u64,
+}
+
+impl Default for AnnexBAssembler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnnexBAssembler {
+    const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_AU_BYTES: usize = 4 * 1024 * 1024;
+    const FRAME_STEP_US: u64 = 16_666;
+
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            sps: None,
+            pps: None,
+            codec_triple: [0x64, 0x00, 0x2A],
+            pending_au: Vec::with_capacity(64 * 1024),
+            pending_is_key: false,
+            frame_index: 0,
+        }
+    }
+
+    /// Feeds raw bytes from `scrcpy-server` and returns finished WebSocket
+    /// packets (`[flags(1) | avc_triple(3) | timestamp_us_le(8) | AnnexB_AU...]`).
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if chunk.is_empty() {
+            return out;
+        }
+        if self.buf.len() + chunk.len() > Self::MAX_BUFFER_BYTES {
+            self.buf.clear();
+            self.pending_au.clear();
+            self.pending_is_key = false;
+        }
+        self.buf.extend_from_slice(chunk);
+
+        let Some((first_pos, _)) = find_start_code(&self.buf, 0) else {
+            // Retain trailing zeroes in case a start code straddles TCP reads.
+            let keep = self.buf.len().min(3);
+            let drain_to = self.buf.len() - keep;
+            self.buf.drain(..drain_to);
+            return out;
+        };
+        if first_pos > 0 {
+            self.buf.drain(..first_pos);
+        }
+
+        while let Some((_, sc_len)) = find_start_code(&self.buf, 0) {
+            let Some((next_pos, _)) = find_start_code(&self.buf, sc_len) else {
+                break;
+            };
+            let nal = self.buf[sc_len..next_pos].to_vec();
+            self.buf.drain(..next_pos);
+            self.handle_nal(&nal, &mut out);
+        }
+
+        out
+    }
+
+    pub fn flush(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if let Some((_, sc_len)) = find_start_code(&self.buf, 0) {
+            if sc_len < self.buf.len() {
+                let tail = self.buf[sc_len..].to_vec();
+                self.buf.clear();
+                self.handle_nal(&tail, &mut out);
+            }
+        }
+        self.flush_au(&mut out);
+        out
+    }
+
+    fn handle_nal(&mut self, nal: &[u8], out: &mut Vec<Vec<u8>>) {
+        if nal.is_empty() {
+            return;
+        }
+        let nal_type = nal[0] & 0x1F;
+        match nal_type {
+            7 => {
+                // SPS
+                self.flush_au(out);
+                self.sps = Some(nal.to_vec());
+                if nal.len() >= 4 {
+                    self.codec_triple = [nal[1], nal[2], nal[3]];
+                }
+            }
+            8 => {
+                // PPS
+                self.flush_au(out);
+                self.pps = Some(nal.to_vec());
+            }
+            6 | 9 => {
+                // SEI / AUD boundary
+                self.flush_au(out);
+            }
+            1..=5 => {
+                let first_mb_zero = nal.len() >= 2 && (nal[1] & 0x80) != 0;
+                let is_idr = nal_type == 5;
+                if !self.pending_au.is_empty()
+                    && (first_mb_zero || (is_idr && !self.pending_is_key))
+                {
+                    self.flush_au(out);
+                }
+                if is_idr {
+                    self.pending_is_key = true;
+                }
+                if self.pending_au.len() + 4 + nal.len() <= Self::MAX_AU_BYTES {
+                    self.pending_au.extend_from_slice(&[0, 0, 0, 1]);
+                    self.pending_au.extend_from_slice(nal);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_au(&mut self, out: &mut Vec<Vec<u8>>) {
+        if self.pending_au.is_empty() {
+            self.pending_is_key = false;
+            return;
+        }
+
+        let is_key = self.pending_is_key;
+        let extra_param_bytes = if is_key {
+            self.sps.as_ref().map_or(0, |s| 4 + s.len())
+                + self.pps.as_ref().map_or(0, |p| 4 + p.len())
+        } else {
+            0
+        };
+
+        let mut packet = Vec::with_capacity(12 + extra_param_bytes + self.pending_au.len());
+        packet.push(u8::from(is_key));
+        packet.extend_from_slice(&self.codec_triple);
+        let ts_us = self.frame_index.saturating_mul(Self::FRAME_STEP_US);
+        self.frame_index = self.frame_index.saturating_add(1);
+        packet.extend_from_slice(&ts_us.to_le_bytes());
+
+        if is_key {
+            if let Some(sps) = &self.sps {
+                packet.extend_from_slice(&[0, 0, 0, 1]);
+                packet.extend_from_slice(sps);
+            }
+            if let Some(pps) = &self.pps {
+                packet.extend_from_slice(&[0, 0, 0, 1]);
+                packet.extend_from_slice(pps);
+            }
+        }
+        packet.extend_from_slice(&self.pending_au);
+        self.pending_au.clear();
+        self.pending_is_key = false;
+        out.push(packet);
+    }
+}
+
+fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    if data.len() < from + 3 {
+        return None;
+    }
+    let mut i = from + 2;
+    while i < data.len() {
+        if data[i] == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
+            if i >= from + 3 && data[i - 3] == 0 {
+                return Some((i - 3, 4));
+            }
+            return Some((i - 2, 3));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strips horizontal `flip` from `--capture-orientation` values while preserving
+/// rotation angles and `@` lock prefixes (mirroring is zero-cost on `<canvas>`).
+fn strip_flip_from_orientation(val: &str) -> String {
+    let trimmed = val.trim();
+    let (locked, rest) = if let Some(r) = trimmed.strip_prefix('@') {
+        (true, r)
+    } else {
+        (false, trimmed)
+    };
+    let deg = rest.strip_prefix("flip").unwrap_or(rest);
+    if locked {
+        format!("@{deg}")
+    } else {
+        deg.to_string()
+    }
+}
+
+/// Translates `StudioSettings` + probed camera table into exact `com.genymobile.scrcpy.Server`
+/// arguments (`key=value`, raw H.264 Annex-B over `tunnel_forward=true`).
+pub fn build_server_args(
+    s: &StudioSettings,
+    scrcpy_version: &str,
+    scid: &str,
+    scrcpy_major: i32,
+    probed_cameras: Option<&[CameraInfo]>,
+) -> (Vec<String>, Vec<String>) {
+    let mut photo_s = s.clone();
+    photo_s.video_codec = "h264".to_string();
+    photo_s.audio_enabled = false;
+    photo_s.record_enabled = false;
+    photo_s.no_playback = false;
+    photo_s.max_fps = 0;
+
+    let built = command_builder::build_scrcpy_command(
+        &photo_s,
+        "scrcpy",
+        "",
+        scrcpy_major.max(3),
+        None,
+        probed_cameras,
+    );
+
+    let ver = if scrcpy_version.trim().is_empty() {
+        "3.0"
+    } else {
+        scrcpy_version.trim()
+    };
+
+    let mut args = vec![
+        ver.to_string(),
+        format!("scid={scid}"),
+        "log_level=info".to_string(),
+        "video_source=camera".to_string(),
+        "video_codec=h264".to_string(),
+    ];
+
+    let bps = u64::try_from(photo_s.video_bitrate_mbps.clamp(2, 120)).unwrap_or(16) * 1_000_000;
+    args.push(format!("video_bit_rate={bps}"));
+
+    if !photo_s.video_encoder.trim().is_empty() {
+        args.push(format!("video_encoder={}", photo_s.video_encoder.trim()));
+    }
+
+    let mut codec_opts = vec!["i-frame-interval=1".to_string(), "profile=8".to_string()];
+    for opt in photo_s
+        .video_codec_options
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        let lower = opt.to_lowercase();
+        if !lower.starts_with("i-frame-interval=") && !lower.starts_with("profile=") {
+            codec_opts.push(opt.to_string());
+        }
+    }
+    args.push(format!("video_codec_options={}", codec_opts.join(",")));
+
+    for flag in &built.args {
+        if let Some(v) = flag.strip_prefix("--camera-id=") {
+            args.push(format!("camera_id={v}"));
+        } else if let Some(v) = flag.strip_prefix("--camera-facing=") {
+            args.push(format!("camera_facing={v}"));
+        } else if let Some(v) = flag.strip_prefix("--camera-size=") {
+            args.push(format!("camera_size={v}"));
+        } else if let Some(v) = flag.strip_prefix("--camera-ar=") {
+            args.push(format!("camera_ar={v}"));
+        } else if let Some(v) = flag.strip_prefix("--camera-fps=") {
+            args.push(format!("camera_fps={v}"));
+        } else if flag == "--camera-high-speed" {
+            args.push("camera_high_speed=true".to_string());
+        } else if flag == "--camera-torch" {
+            args.push("camera_torch=true".to_string());
+        } else if let Some(v) = flag.strip_prefix("--crop=") {
+            args.push(format!("crop={v}"));
+        } else if let Some(v) = flag.strip_prefix("--angle=") {
+            args.push(format!("angle={v}"));
+        } else if let Some(v) = flag.strip_prefix("--capture-orientation=") {
+            let clean = strip_flip_from_orientation(v);
+            if !clean.is_empty() && clean != "0" {
+                args.push(format!("capture_orientation={clean}"));
+            }
+        }
+    }
+
+    args.push("audio=false".to_string());
+    args.push("control=false".to_string());
+    args.push("tunnel_forward=true".to_string());
+    args.push("cleanup=false".to_string());
+    args.push("raw_stream=true".to_string());
+
+    (args, built.warnings)
+}
+
+struct ActivePhotoStream {
+    adb_path: String,
+    device_args: Vec<String>,
+    forward_port: u16,
+    child: Arc<Mutex<Option<Child>>>,
+    stopping: Arc<AtomicBool>,
+    reader_task: Option<tokio::task::JoinHandle<()>>,
+    ws_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(windows)]
+    _job: Option<platform::OwnedJobObject>,
+}
+
+#[derive(Clone)]
+pub struct PhotoStreamManager {
+    active: Arc<Mutex<Option<ActivePhotoStream>>>,
+    events: mpsc::UnboundedSender<PhotoStreamEvent>,
+}
+
+impl PhotoStreamManager {
+    pub fn new(events: mpsc::UnboundedSender<PhotoStreamEvent>) -> Self {
+        Self {
+            active: Arc::new(Mutex::new(None)),
+            events,
+        }
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.active.lock().await.is_some()
+    }
+
+    pub async fn start(
+        &self,
+        settings: StudioSettings,
+        binaries: ResolvedBinaries,
+        probed_cameras: Vec<CameraInfo>,
+    ) -> Result<String, String> {
+        self.stop().await;
+
+        let scrcpy_exe = Path::new(binaries.scrcpy_path.trim());
+        let scrcpy_dir = scrcpy_exe
+            .parent()
+            .ok_or_else(|| "scrcpy folder could not be resolved.".to_string())?;
+        let server_path = scrcpy_dir.join("scrcpy-server");
+        if !server_path.is_file() {
+            return Err(format!(
+                "scrcpy-server not found next to scrcpy.exe ({})",
+                server_path.display()
+            ));
+        }
+
+        let adb_path = resolve_adb_path(&binaries, scrcpy_dir)
+            .ok_or_else(|| "adb.exe was not found next to scrcpy.".to_string())?;
+        let device_args = build_adb_device_args(&settings);
+
+        let cams_opt = if probed_cameras.is_empty() {
+            None
+        } else {
+            Some(probed_cameras.as_slice())
+        };
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Could not bind local WebSocket listener: {e}"))?;
+        let ws_port = ws_listener
+            .local_addr()
+            .map_err(|e| format!("Could not inspect WebSocket port: {e}"))?
+            .port();
+
+        let (token_u1, token_u2) = (next_scid(), next_scid());
+        let auth_token = format!("{token_u1:08x}{token_u2:08x}");
+        let ws_url = format!("ws://127.0.0.1:{ws_port}/?token={auth_token}");
+
+        let (frame_tx, _) = broadcast::channel::<Vec<u8>>(32);
+        let last_keyframe: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+
+        let ws_task = {
+            let expected = auth_token.clone();
+            let bcast = frame_tx.clone();
+            let kf_cache = last_keyframe.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = ws_listener.accept().await {
+                    let tok = expected.clone();
+                    let mut rx = bcast.subscribe();
+                    let kf = kf_cache.clone();
+                    tokio::spawn(async move {
+                        let cb =
+                            |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
+                                let ok = req.uri().query().is_some_and(|q| {
+                                    q.split('&').any(|pair| {
+                                        pair.strip_prefix("token=").is_some_and(|t| t == tok)
+                                    })
+                                });
+                                if ok {
+                                    Ok(resp)
+                                } else {
+                                    Err(ErrorResponse::new(Some("Unauthorized".to_string())))
+                                }
+                            };
+                        let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, cb).await
+                        else {
+                            return;
+                        };
+                        let initial = { kf.lock().await.clone() };
+                        if let Some(bytes) = initial {
+                            if ws.send(Message::Binary(bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                        loop {
+                            match rx.recv().await {
+                                Ok(bytes) => {
+                                    if ws.send(Message::Binary(bytes)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        // Push scrcpy-server once onto the device
+        run_adb_simple(
+            &adb_path,
+            &device_args,
+            &[
+                "push",
+                &server_path.to_string_lossy(),
+                "/data/local/tmp/scrcpy-server.jar",
+            ],
+        )
+        .await?;
+
+        let launch_attempt = self
+            .spawn_and_connect(
+                &adb_path,
+                &device_args,
+                &settings,
+                &binaries,
+                cams_opt,
+                false,
+            )
+            .await;
+
+        let (forward_port, child_arc, tcp_stream, _job) = match launch_attempt {
+            Ok(connected) => connected,
+            Err(first_err) => {
+                let _ = self.events.send(PhotoStreamEvent::Log {
+                    level: "warn".to_string(),
+                    message: format!(
+                        "Photo stream primary launch failed ({first_err}); retrying with safe camera fallback..."
+                    ),
+                });
+                let fallback = command_builder::build_safe_fallback_settings(&settings, cams_opt);
+                self.spawn_and_connect(
+                    &adb_path,
+                    &device_args,
+                    &fallback,
+                    &binaries,
+                    cams_opt,
+                    true,
+                )
+                .await?
+            }
+        };
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_flag = stopping.clone();
+        let active_ref = self.active.clone();
+        let events_tx = self.events.clone();
+        let child_for_reader = child_arc.clone();
+        let adb_cleanup = adb_path.clone();
+        let dev_cleanup = device_args.clone();
+
+        let reader_task = tokio::spawn(async move {
+            let mut stream = tcp_stream;
+            let mut assembler = AnnexBAssembler::new();
+            let mut buf = vec![0u8; 65_536];
+
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for pkt in assembler.push(&buf[..n]) {
+                            if pkt.first().copied() == Some(1) {
+                                *last_keyframe.lock().await = Some(pkt.clone());
+                            }
+                            let _ = frame_tx.send(pkt);
+                        }
+                    }
+                }
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+
+            if !stop_flag.load(Ordering::Relaxed) {
+                let _ = events_tx.send(PhotoStreamEvent::Log {
+                    level: "warn".to_string(),
+                    message: "Direct photo camera stream ended.".to_string(),
+                });
+                if let Some(mut c) = child_for_reader.lock().await.take() {
+                    let _ = c.kill().await;
+                }
+                remove_adb_forward(&adb_cleanup, &dev_cleanup, forward_port).await;
+                let mut guard = active_ref.lock().await;
+                if let Some(mut act) = guard.take() {
+                    if let Some(ws) = act.ws_task.take() {
+                        ws.abort();
+                    }
+                }
+                let _ = events_tx.send(PhotoStreamEvent::StateChanged {
+                    running: false,
+                    ws_url: String::new(),
+                });
+            }
+        });
+
+        {
+            let mut guard = self.active.lock().await;
+            *guard = Some(ActivePhotoStream {
+                adb_path,
+                device_args,
+                forward_port,
+                child: child_arc,
+                stopping,
+                reader_task: Some(reader_task),
+                ws_task: Some(ws_task),
+                #[cfg(windows)]
+                _job,
+            });
+        }
+
+        let _ = self.events.send(PhotoStreamEvent::StateChanged {
+            running: true,
+            ws_url: ws_url.clone(),
+        });
+        let _ = self.events.send(PhotoStreamEvent::Log {
+            level: "success".to_string(),
+            message: format!("Fullscreen Photo Stream active ({ws_url})."),
+        });
+
+        Ok(ws_url)
+    }
+
+    async fn spawn_and_connect(
+        &self,
+        adb_path: &str,
+        device_args: &[String],
+        settings: &StudioSettings,
+        binaries: &ResolvedBinaries,
+        cams_opt: Option<&[CameraInfo]>,
+        is_fallback: bool,
+    ) -> Result<
+        (
+            u16,
+            Arc<Mutex<Option<Child>>>,
+            TcpStream,
+            Option<platform::OwnedJobObject>,
+        ),
+        String,
+    > {
+        let scid = format!("{:08x}", next_scid() & 0x7FFF_FFFF);
+        let (server_args, warnings) = build_server_args(
+            settings,
+            &binaries.scrcpy_version,
+            &scid,
+            binaries.scrcpy_major,
+            cams_opt,
+        );
+        if !is_fallback {
+            let mut seen = HashSet::new();
+            for w in warnings {
+                if seen.insert(w.clone()) {
+                    let _ = self.events.send(PhotoStreamEvent::Log {
+                        level: "warn".to_string(),
+                        message: w,
+                    });
+                }
+            }
+        }
+
+        let forward_port = reserve_free_tcp_port()?;
+        run_adb_simple(
+            adb_path,
+            device_args,
+            &[
+                "forward",
+                &format!("tcp:{forward_port}"),
+                &format!("localabstract:scrcpy_{scid}"),
+            ],
+        )
+        .await?;
+
+        let mut cmd = Command::new(adb_path);
+        for a in device_args {
+            cmd.arg(a);
+        }
+        cmd.arg("shell");
+        cmd.arg("CLASSPATH=/data/local/tmp/scrcpy-server.jar");
+        cmd.arg("app_process");
+        cmd.arg("/");
+        cmd.arg("com.genymobile.scrcpy.Server");
+        for a in &server_args {
+            cmd.arg(a);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        platform::configure_no_window(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                remove_adb_forward(adb_path, device_args, forward_port).await;
+                return Err(format!("Failed to start scrcpy-server via adb: {e}"));
+            }
+        };
+
+        #[cfg(windows)]
+        let job = {
+            let j = platform::OwnedJobObject::new().ok();
+            if let (Some(ref job_obj), Some(pid)) = (&j, child.id()) {
+                let _ = job_obj.assign_pid(pid);
+            }
+            j
+        };
+        #[cfg(not(windows))]
+        let job: Option<platform::OwnedJobObject> = None;
+
+        if let Some(stdout) = child.stdout.take() {
+            let tx = self.events.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let level = if line.contains("ERROR") || line.contains("Exception") {
+                        "error"
+                    } else if line.contains("WARN") {
+                        "warn"
+                    } else {
+                        "info"
+                    };
+                    let _ = tx.send(PhotoStreamEvent::Log {
+                        level: level.to_string(),
+                        message: line,
+                    });
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tx = self.events.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let level = if line.contains("WARN") {
+                        "warn"
+                    } else {
+                        "error"
+                    };
+                    let _ = tx.send(PhotoStreamEvent::Log {
+                        level: level.to_string(),
+                        message: line,
+                    });
+                }
+            });
+        }
+
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let connect_res = connect_and_await_first_byte(forward_port, &child_arc).await;
+        match connect_res {
+            Ok(stream) => Ok((forward_port, child_arc, stream, job)),
+            Err(err) => {
+                if let Some(mut c) = child_arc.lock().await.take() {
+                    let _ = c.kill().await;
+                }
+                remove_adb_forward(adb_path, device_args, forward_port).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn stop(&self) {
+        let taken = { self.active.lock().await.take() };
+        let Some(mut act) = taken else {
+            return;
+        };
+
+        act.stopping.store(true, Ordering::SeqCst);
+        if let Some(t) = act.reader_task.take() {
+            t.abort();
+        }
+        if let Some(t) = act.ws_task.take() {
+            t.abort();
+        }
+        if let Some(mut c) = act.child.lock().await.take() {
+            let _ = c.kill().await;
+        }
+        remove_adb_forward(&act.adb_path, &act.device_args, act.forward_port).await;
+        let _ = self.events.send(PhotoStreamEvent::StateChanged {
+            running: false,
+            ws_url: String::new(),
+        });
+    }
+}
+
+async fn connect_and_await_first_byte(
+    port: u16,
+    child_arc: &Arc<Mutex<Option<Child>>>,
+) -> Result<TcpStream, String> {
+    let mut last_err = "Could not connect to scrcpy-server ADB socket".to_string();
+    for _ in 0..75 {
+        if let Some(ref mut c) = *child_arc.lock().await {
+            if let Ok(Some(status)) = c.try_wait() {
+                return Err(format!("scrcpy-server exited early ({status})"));
+            }
+        }
+        match TcpStream::connect(("127.0.0.1", port)).await {
+            Ok(s) => {
+                match tokio::time::timeout(Duration::from_millis(1500), s.readable()).await {
+                    Ok(Ok(())) => {
+                        let mut peek = [0u8; 1];
+                        match tokio::time::timeout(Duration::from_millis(1500), s.peek(&mut peek))
+                            .await
+                        {
+                            Ok(Ok(n)) if n > 0 => return Ok(s),
+                            Ok(Ok(_)) => {
+                                // `adb forward` closes immediately with 0 bytes until scrcpy-server
+                                // finishes binding LocalServerSocket and opening Camera2 on Android.
+                                last_err = "scrcpy-server closed video socket before sending data"
+                                    .to_string();
+                            }
+                            Ok(Err(e)) => {
+                                last_err = format!("Photo video socket read error: {e}");
+                            }
+                            Err(_) => {
+                                last_err =
+                                    "Timed out waiting for first H.264 camera frame".to_string();
+                            }
+                        }
+                    }
+                    _ => {
+                        last_err = "Timed out waiting for ADB video socket".to_string();
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("TCP connect wait: {e}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    Err(last_err)
+}
+
+fn next_scid() -> u64 {
+    SCID_COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B1)
+}
+
+fn reserve_free_tcp_port() -> Result<u16, String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Could not reserve local ADB forward port: {e}"))?;
+    let port = l
+        .local_addr()
+        .map_err(|e| format!("Could not read reserved port: {e}"))?
+        .port();
+    Ok(port)
+}
+
+fn resolve_adb_path(binaries: &ResolvedBinaries, scrcpy_dir: &Path) -> Option<String> {
+    if !binaries.adb_path.trim().is_empty() && Path::new(binaries.adb_path.trim()).is_file() {
+        return Some(binaries.adb_path.trim().to_string());
+    }
+    let exe_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+    let sibling: PathBuf = scrcpy_dir.join(exe_name);
+    sibling
+        .is_file()
+        .then(|| sibling.to_string_lossy().into_owned())
+}
+
+fn build_adb_device_args(s: &StudioSettings) -> Vec<String> {
+    if !s.serial.trim().is_empty() {
+        vec!["-s".to_string(), s.serial.trim().to_string()]
+    } else if s.connection_mode == "usb" {
+        vec!["-d".to_string()]
+    } else if s.connection_mode == "tcpip" {
+        vec!["-e".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+async fn run_adb_simple(
+    adb_path: &str,
+    device_args: &[String],
+    args: &[&str],
+) -> Result<(), String> {
+    let mut cmd = Command::new(adb_path);
+    for a in device_args {
+        cmd.arg(a);
+    }
+    for a in args {
+        cmd.arg(a);
+    }
+    platform::configure_no_window(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| "adb command timed out".to_string())?
+        .map_err(|e| format!("adb failed: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = if stderr.is_empty() { stdout } else { stderr };
+        return Err(if msg.is_empty() {
+            format!("adb exited with {}", out.status)
+        } else {
+            msg
+        });
+    }
+    Ok(())
+}
+
+async fn remove_adb_forward(adb_path: &str, device_args: &[String], port: u16) {
+    let arg = format!("tcp:{port}");
+    let _ = run_adb_simple(adb_path, device_args, &["forward", "--remove", &arg]).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{CameraMode, SizingMode, TorchMode};
+
+    #[test]
+    fn annex_b_assembler_prepends_sps_pps_before_idr_and_splits_delta_frames() {
+        let mut asm = AnnexBAssembler::new();
+
+        // Feed SPS + PPS + IDR split across two TCP pushes, followed by P-frame start code + payload
+        let mut chunk1 = Vec::new();
+        chunk1.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC]); // SPS
+        chunk1.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xEE, 0x0D, 0x8B]); // PPS
+        chunk1.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x11, 0x22]); // IDR partial
+
+        let pkts1 = asm.push(&chunk1);
+        assert!(
+            pkts1.is_empty(),
+            "IDR waits for next start code to finish AU"
+        );
+
+        let mut chunk2 = Vec::new();
+        chunk2.extend_from_slice(&[0x33, 0x44]); // rest of IDR
+        chunk2.extend_from_slice(&[0, 0, 1, 0x41, 0x9A, 0x55]); // 3-byte start code + non-IDR P-slice
+        chunk2.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9B, 0x66]); // next P-slice triggers flush of first P-slice
+
+        let mut pkts2 = asm.push(&chunk2);
+        pkts2.extend(asm.flush());
+
+        assert_eq!(pkts2.len(), 3);
+
+        // Packet 0: Keyframe with [1][64 00 2A][ts][SPS][PPS][IDR]
+        assert_eq!(pkts2[0][0], 1);
+        assert_eq!(&pkts2[0][1..4], &[0x64, 0x00, 0x2A]);
+        assert_eq!(u64::from_le_bytes(pkts2[0][4..12].try_into().unwrap()), 0);
+        let payload0 = &pkts2[0][12..];
+        assert!(payload0.starts_with(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC]));
+        assert!(payload0
+            .windows(8)
+            .any(|w| w == [0, 0, 0, 1, 0x68, 0xEE, 0x0D, 0x8B]));
+        assert!(payload0.windows(6).any(|w| w == [0, 0, 0, 1, 0x65, 0x88]));
+
+        // Packet 1 & 2: Delta frames without SPS/PPS duplication
+        assert_eq!(pkts2[1][0], 0);
+        assert_eq!(
+            u64::from_le_bytes(pkts2[1][4..12].try_into().unwrap()),
+            16_666
+        );
+        assert_eq!(&pkts2[1][12..], &[0, 0, 0, 1, 0x41, 0x9A, 0x55]);
+
+        assert_eq!(pkts2[2][0], 0);
+        assert_eq!(
+            u64::from_le_bytes(pkts2[2][4..12].try_into().unwrap()),
+            33_332
+        );
+        assert_eq!(&pkts2[2][12..], &[0, 0, 0, 1, 0x41, 0x9B, 0x66]);
+    }
+
+    #[test]
+    fn build_server_args_emits_raw_camera_options_and_strips_flip() {
+        let s = StudioSettings {
+            camera_mode: CameraMode::Photo,
+            camera_facing: "back".to_string(),
+            camera_sizing_mode: SizingMode::Ar,
+            camera_ar: "9:16".to_string(),
+            camera_fps: 60,
+            camera_torch_mode: TorchMode::Always,
+            capture_orientation: "flip90".to_string(),
+            video_bitrate_mbps: 20,
+            ..StudioSettings::default()
+        };
+
+        let (args, _) = build_server_args(&s, "5.1", "01020304", 5, None);
+        assert_eq!(args[0], "5.1");
+        assert!(args.contains(&"scid=01020304".to_string()));
+        assert!(args.contains(&"video_source=camera".to_string()));
+        assert!(args.contains(&"video_codec=h264".to_string()));
+        assert!(args.contains(&"video_bit_rate=20000000".to_string()));
+        assert!(args.contains(&"camera_torch=true".to_string()));
+        assert!(args.contains(&"capture_orientation=90".to_string()));
+        assert!(!args.iter().any(|a| a.contains("flip")));
+        assert!(args.contains(&"tunnel_forward=true".to_string()));
+        assert!(args.contains(&"raw_stream=true".to_string()));
+        assert!(args.contains(&"audio=false".to_string()));
+        assert!(args.contains(&"control=false".to_string()));
+    }
+}

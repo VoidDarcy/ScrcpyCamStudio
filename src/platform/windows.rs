@@ -1,0 +1,1224 @@
+use crate::command_builder;
+use crate::error::{AppError, AppResult};
+use crate::platform::{parse_wh, DetectedWindowInfo, DockedGeometry};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetClientRect,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_EXITSIZEMOVE,
+    WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WS_BORDER_FLAG: isize = 0x0080_0000;
+
+pub fn configure_no_window(cmd: &mut tokio::process::Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+pub fn configure_std_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// RAII handle wrapping a Win32 Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so no child `scrcpy` process
+/// survives if Studio exits or crashes unexpectedly.
+#[derive(Debug)]
+pub struct OwnedJobObject {
+    handle: HANDLE,
+}
+
+unsafe impl Send for OwnedJobObject {}
+unsafe impl Sync for OwnedJobObject {}
+
+impl OwnedJobObject {
+    pub fn new() -> AppResult<Self> {
+        let handle = unsafe { CreateJobObjectW(None, None) }
+            .map_err(|e| AppError::Platform(format!("CreateJobObjectW failed: {e}")))?;
+
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        let res = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                    .unwrap_or(0),
+            )
+        };
+        if let Err(err) = res {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(AppError::Platform(format!(
+                "SetInformationJobObject failed: {err}"
+            )));
+        }
+
+        Ok(Self { handle })
+    }
+
+    pub fn assign_pid(&self, pid: u32) -> AppResult<()> {
+        let proc_handle = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) }
+            .map_err(|e| AppError::Platform(format!("OpenProcess({pid}) failed: {e}")))?;
+
+        let assign_res = unsafe { AssignProcessToJobObject(self.handle, proc_handle) };
+        let _ = unsafe { CloseHandle(proc_handle) };
+
+        assign_res
+            .map_err(|e| AppError::Platform(format!("AssignProcessToJobObject({pid}) failed: {e}")))
+    }
+}
+
+impl Drop for OwnedJobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            let _ = unsafe { CloseHandle(self.handle) };
+            self.handle = HANDLE::default();
+        }
+    }
+}
+
+struct FindWindowSearch {
+    target_pid: u32,
+    best: Option<DetectedWindowInfo>,
+}
+
+unsafe extern "system" fn enum_camera_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut FindWindowSearch);
+    let mut win_pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut win_pid));
+    if win_pid != search.target_pid {
+        return BOOL(1);
+    }
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let cls = read_class_name(hwnd);
+    if cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        || cls.eq_ignore_ascii_case("PseudoConsoleWindow")
+    {
+        return BOOL(1);
+    }
+
+    let title = read_window_text(hwnd);
+    let candidate = DetectedWindowInfo {
+        handle: hwnd.0 as isize,
+        title: title.clone(),
+        class_name: cls.clone(),
+        is_visible: true,
+    };
+
+    if cls.eq_ignore_ascii_case("SDL_app") {
+        search.best = Some(candidate);
+        return BOOL(0);
+    }
+
+    if search.best.is_none() && !title.trim().is_empty() {
+        search.best = Some(candidate);
+    }
+    BOOL(1)
+}
+
+pub fn find_camera_window_for_pid(pid: u32) -> Option<DetectedWindowInfo> {
+    let mut search = FindWindowSearch {
+        target_pid: pid,
+        best: None,
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_camera_window_proc),
+            LPARAM((&raw mut search) as isize),
+        )
+    };
+    search.best
+}
+
+struct HideConsoleSearch {
+    target_pid: u32,
+    scrcpy_exe_lower: String,
+    hid_any: bool,
+}
+
+unsafe extern "system" fn enum_hide_console_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut HideConsoleSearch);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let cls = read_class_name(hwnd);
+    let is_console = cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        || cls.eq_ignore_ascii_case("PseudoConsoleWindow")
+        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS");
+    if !is_console {
+        return BOOL(1);
+    }
+
+    let mut win_pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut win_pid));
+    let title_lower = read_window_text(hwnd).to_lowercase();
+
+    let matches_pid = win_pid == state.target_pid;
+    let matches_title = !title_lower.is_empty()
+        && (title_lower.contains("scrcpy")
+            || (!state.scrcpy_exe_lower.is_empty()
+                && title_lower.contains(&state.scrcpy_exe_lower)));
+
+    if matches_pid || matches_title {
+        if cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS") {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        state.hid_any = true;
+    }
+
+    BOOL(1)
+}
+
+pub fn hide_console_windows_for_pid(pid: u32, scrcpy_exe_path: &str) -> bool {
+    let mut state = HideConsoleSearch {
+        target_pid: pid,
+        scrcpy_exe_lower: scrcpy_exe_path.to_lowercase(),
+        hid_any: false,
+    };
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_hide_console_proc),
+            LPARAM((&raw mut state) as isize),
+        )
+    };
+    state.hid_any
+}
+
+pub fn is_window_valid(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsWindow(HWND(hwnd as *mut _)).as_bool() }
+}
+
+pub fn is_host_minimized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsIconic(HWND(hwnd as *mut _)).as_bool() }
+}
+
+/// Computes the screen-space bounding rectangle of the sticky left camera stage
+/// inside the Studio host window so `scrcpy` docks cleanly without covering tabs or bars.
+pub fn compute_stage_screen_rect(host_hwnd: isize) -> (i32, i32, i32, i32) {
+    if host_hwnd == 0 {
+        return (48, 220, 440, 290);
+    }
+    let hwnd = HWND(host_hwnd as *mut _);
+    let mut cr = RECT::default();
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetClientRect(hwnd, &raw mut cr).is_err() }
+        || !unsafe { ClientToScreen(hwnd, &raw mut pt).as_bool() }
+    {
+        return (48, 220, 440, 290);
+    }
+
+    let cli_w = (cr.right - cr.left).max(600);
+    let cli_h = (cr.bottom - cr.top).max(400);
+
+    // Match WPF MainWindow proportions (0.44* vs 1* ~= 31% left column): 24px outer padding, topbar+tabs ~120px
+    let left_col_w = (((cli_w - 48 - 18) as f64) * 0.31).round() as i32;
+    let stage_x = pt.x + 24;
+    let stage_y = pt.y + 120 + 112;
+    let stage_w = left_col_w.max(280);
+    let stage_h = (cli_h - 120 - 112 - 154).max(180);
+    (stage_x, stage_y, stage_w, stage_h)
+}
+
+/// Converts a client-relative physical pixel rectangle inside `host_hwnd`
+/// into desktop screen coordinates for exact pixel-accurate camera docking.
+pub fn client_rect_to_screen_rect(
+    host_hwnd: isize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> (i32, i32, i32, i32) {
+    if host_hwnd == 0 {
+        return compute_stage_screen_rect(host_hwnd);
+    }
+    let hwnd = HWND(host_hwnd as *mut _);
+    let mut pt = POINT { x, y };
+    if unsafe { ClientToScreen(hwnd, &raw mut pt).as_bool() } {
+        (pt.x, pt.y, w.max(120), h.max(90))
+    } else {
+        compute_stage_screen_rect(host_hwnd)
+    }
+}
+
+pub fn ensure_obs_capturable_style(cam_hwnd: isize) {
+    if cam_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(cam_hwnd as *mut _);
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let desired = (ex_style & !(WS_EX_TOOLWINDOW.0 as isize)) | (WS_EX_APPWINDOW.0 as isize);
+    if desired != ex_style {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+pub fn capture_native_geometry(
+    cam_hwnd: isize,
+    fallback_size: &str,
+    capture_orientation: &str,
+) -> DockedGeometry {
+    if cam_hwnd != 0 {
+        let hwnd = HWND(cam_hwnd as *mut _);
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            std::thread::sleep(std::time::Duration::from_millis(70));
+        }
+
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        let got_wr = unsafe { GetWindowRect(hwnd, &raw mut wr).is_ok() };
+        let got_cr = unsafe { GetClientRect(hwnd, &raw mut cr).is_ok() };
+        if got_wr && got_cr {
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
+            let cli_w = cr.right - cr.left;
+            let cli_h = cr.bottom - cr.top;
+            if cli_w > 50 && cli_h > 50 {
+                return DockedGeometry {
+                    native_client_aspect: f64::from(cli_w) / f64::from(cli_h),
+                    frame_overhead_w: (win_w - cli_w).max(0),
+                    frame_overhead_h: (win_h - cli_h).max(0),
+                };
+            }
+        }
+    }
+
+    let mut fallback_aspect = 16.0 / 9.0;
+    if let Some((mut sw, mut sh)) = parse_wh(fallback_size) {
+        if capture_orientation.ends_with("90") || capture_orientation.ends_with("270") {
+            std::mem::swap(&mut sw, &mut sh);
+        }
+        fallback_aspect = f64::from(sw) / f64::from(sh);
+    }
+
+    DockedGeometry {
+        native_client_aspect: fallback_aspect,
+        frame_overhead_w: 0,
+        frame_overhead_h: 0,
+    }
+}
+
+pub fn compute_aspect_preserving_rect(
+    host_x: i32,
+    host_y: i32,
+    host_w: i32,
+    host_h: i32,
+    geom: DockedGeometry,
+) -> (i32, i32, i32, i32) {
+    let aspect = if geom.native_client_aspect > 0.1 {
+        geom.native_client_aspect
+    } else {
+        16.0 / 9.0
+    };
+    let fw = geom.frame_overhead_w;
+    let fh = geom.frame_overhead_h;
+
+    let avail_cli_w = f64::from((host_w - fw).max(160));
+    let avail_cli_h = f64::from((host_h - fh).max(90));
+
+    let mut fit_cli_w = avail_cli_w;
+    let mut fit_cli_h = fit_cli_w / aspect;
+    if fit_cli_h > avail_cli_h {
+        fit_cli_h = avail_cli_h;
+        fit_cli_w = fit_cli_h * aspect;
+    }
+
+    let out_w = ((fit_cli_w.round() as i32) + fw).max(160);
+    let out_h = ((fit_cli_h.round() as i32) + fh).max(120);
+    let out_x = host_x + (host_w - out_w) / 2;
+    let out_y = host_y + (host_h - out_h) / 2;
+    (out_x, out_y, out_w, out_h)
+}
+
+pub fn embed_camera_window(
+    cam_hwnd: isize,
+    host_hwnd: isize,
+    screen_x: i32,
+    screen_y: i32,
+    width: i32,
+    height: i32,
+    geom: DockedGeometry,
+) -> Option<isize> {
+    if cam_hwnd == 0 || host_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return None;
+    }
+    let hwnd = HWND(cam_hwnd as *mut _);
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        std::thread::sleep(std::time::Duration::from_millis(70));
+    }
+    let original_style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    ensure_obs_capturable_style(cam_hwnd);
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    align_docked_camera(
+        cam_hwnd, host_hwnd, screen_x, screen_y, width, height, geom, true, false,
+    );
+    Some(original_style)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn align_docked_camera(
+    cam_hwnd: isize,
+    host_hwnd: isize,
+    screen_x: i32,
+    screen_y: i32,
+    width: i32,
+    height: i32,
+    geom: DockedGeometry,
+    show_on_top_of_host: bool,
+    host_minimized: bool,
+) {
+    if cam_hwnd == 0 || host_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return;
+    }
+    let cam = HWND(cam_hwnd as *mut _);
+    let host = HWND(host_hwnd as *mut _);
+
+    if !host_minimized && unsafe { IsIconic(cam).as_bool() } {
+        let _ = unsafe { ShowWindow(cam, SW_RESTORE) };
+    }
+
+    let (tx, ty, tw, th) = compute_aspect_preserving_rect(screen_x, screen_y, width, height, geom);
+
+    if host_minimized || !show_on_top_of_host {
+        let after = if host_minimized { HWND_BOTTOM } else { host };
+        let _ = unsafe { SetWindowPos(cam, after, tx, ty, tw, th, SWP_NOACTIVATE) };
+        return;
+    }
+
+    let prev_of_host = unsafe { GetWindow(host, GW_HWNDPREV) }.unwrap_or_default();
+    if prev_of_host == cam {
+        let mut cur = RECT::default();
+        let rect_matches = unsafe { GetWindowRect(cam, &mut cur) }.is_ok()
+            && (cur.left - tx).abs() <= 1
+            && (cur.top - ty).abs() <= 1
+            && ((cur.right - cur.left) - tw).abs() <= 1
+            && ((cur.bottom - cur.top) - th).abs() <= 1;
+        if !rect_matches {
+            let _ = unsafe {
+                SetWindowPos(
+                    cam,
+                    HWND::default(),
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+    } else {
+        let fg = unsafe { GetForegroundWindow() };
+        let studio_active = fg == host || fg == cam;
+        let insert_after = if studio_active {
+            HWND_TOP
+        } else if !prev_of_host.0.is_null() && unsafe { IsWindow(prev_of_host).as_bool() } {
+            prev_of_host
+        } else {
+            HWND_TOP
+        };
+        let _ = unsafe {
+            SetWindowPos(
+                cam,
+                insert_after,
+                tx,
+                ty,
+                tw,
+                th,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HostDockState {
+    cam_hwnd: isize,
+    geom: DockedGeometry,
+    stage_rect: Option<(i32, i32, i32, i32)>,
+    show: bool,
+}
+
+static HOST_DOCK_STATE: OnceLock<Mutex<HostDockState>> = OnceLock::new();
+static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static HOOKED_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static IN_WNDPROC_LOCK: AtomicBool = AtomicBool::new(false);
+
+fn dock_state_lock() -> &'static Mutex<HostDockState> {
+    HOST_DOCK_STATE.get_or_init(|| Mutex::new(HostDockState::default()))
+}
+
+pub fn update_host_dock_lock(
+    cam_hwnd: isize,
+    geom: DockedGeometry,
+    stage_rect: Option<(i32, i32, i32, i32)>,
+    show: bool,
+) {
+    if let Ok(mut g) = dock_state_lock().lock() {
+        *g = HostDockState {
+            cam_hwnd,
+            geom,
+            stage_rect,
+            show,
+        };
+    }
+}
+
+pub fn clear_host_dock_lock() {
+    if let Ok(mut g) = dock_state_lock().lock() {
+        *g = HostDockState::default();
+    }
+}
+
+pub fn install_host_dock_hook(host_hwnd: isize) {
+    if host_hwnd == 0 || !is_window_valid(host_hwnd) {
+        return;
+    }
+    if HOOKED_HOST_HWND
+        .compare_exchange(0, host_hwnd, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let hwnd = HWND(host_hwnd as *mut _);
+    let prev = unsafe {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            host_dock_wndproc as *const () as usize as isize,
+        )
+    };
+    ORIG_WNDPROC.store(prev, Ordering::SeqCst);
+}
+
+fn align_from_dock_state(host_raw: isize, state: HostDockState) {
+    if state.cam_hwnd == 0 || !is_window_valid(state.cam_hwnd) {
+        return;
+    }
+    let minimized = is_host_minimized(host_raw);
+    let (sx, sy, sw, sh) = match state.stage_rect {
+        Some((rx, ry, rw, rh)) if rw > 80 && rh > 80 => {
+            client_rect_to_screen_rect(host_raw, rx, ry, rw, rh)
+        }
+        _ => compute_stage_screen_rect(host_raw),
+    };
+    align_docked_camera(
+        state.cam_hwnd,
+        host_raw,
+        sx,
+        sy,
+        sw,
+        sh,
+        state.geom,
+        state.show,
+        minimized,
+    );
+}
+
+unsafe extern "system" fn host_dock_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let reentrant = IN_WNDPROC_LOCK.swap(true, Ordering::SeqCst);
+    if !reentrant {
+        let state = dock_state_lock().lock().map(|g| *g).unwrap_or_default();
+        let host_raw = hwnd.0 as isize;
+        if state.cam_hwnd != 0 && is_window_valid(state.cam_hwnd) {
+            match msg {
+                WM_WINDOWPOSCHANGING => {
+                    if state.show && !is_host_minimized(host_raw) && lparam.0 != 0 {
+                        let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                        if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+                            keep_docked_camera_above_host(
+                                state.cam_hwnd,
+                                wp.hwndInsertAfter.0 as isize,
+                            );
+                            if wp.hwndInsertAfter.0 as isize != state.cam_hwnd
+                                && wp.hwndInsertAfter != HWND_BOTTOM
+                                && wp.hwndInsertAfter != HWND_TOPMOST
+                            {
+                                wp.hwndInsertAfter = HWND(state.cam_hwnd as *mut _);
+                            }
+                        }
+                    }
+                }
+                WM_WINDOWPOSCHANGED => {
+                    if lparam.0 != 0 {
+                        let wp = &*(lparam.0 as *const WINDOWPOS);
+                        let moved_or_sized = (wp.flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0))
+                            != (SWP_NOMOVE.0 | SWP_NOSIZE.0);
+                        let z_changed = (wp.flags.0 & SWP_NOZORDER.0) == 0;
+                        if moved_or_sized || z_changed {
+                            align_from_dock_state(host_raw, state);
+                        }
+                    }
+                }
+                WM_EXITSIZEMOVE | WM_ACTIVATE | WM_MOUSEACTIVATE => {
+                    align_from_dock_state(host_raw, state);
+                }
+                _ => {}
+            }
+        }
+        IN_WNDPROC_LOCK.store(false, Ordering::SeqCst);
+    }
+
+    let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
+    if orig != 0 {
+        let orig_proc: WNDPROC = Some(std::mem::transmute::<
+            isize,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        >(orig));
+        CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+pub fn keep_docked_camera_above_host(cam_hwnd: isize, host_insert_after: isize) {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return;
+    }
+    if host_insert_after == cam_hwnd
+        || host_insert_after == (HWND_BOTTOM.0 as isize)
+        || host_insert_after == (HWND_TOPMOST.0 as isize)
+    {
+        return;
+    }
+
+    let cam = HWND(cam_hwnd as *mut _);
+    let mut after = if host_insert_after == (HWND_NOTOPMOST.0 as isize) {
+        HWND_TOP
+    } else {
+        HWND(host_insert_after as *mut _)
+    };
+    if !after.0.is_null() && !unsafe { IsWindow(after).as_bool() } {
+        after = HWND_TOP;
+    }
+    let _ = unsafe {
+        SetWindowPos(
+            cam,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+pub fn undock_camera_window(cam_hwnd: isize, original_style: isize) {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return;
+    }
+    let cam = HWND(cam_hwnd as *mut _);
+    let restore = if original_style != 0 {
+        original_style
+    } else {
+        (WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0) as isize
+    };
+    let clean_style = (restore & !(WS_CHILD.0 as isize))
+        | ((WS_CAPTION.0 | WS_THICKFRAME.0 | WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0) as isize);
+    let _ = (clean_style, WS_POPUP, WS_BORDER_FLAG);
+    unsafe {
+        SetWindowLongPtrW(cam, GWL_STYLE, restore);
+    }
+    ensure_obs_capturable_style(cam_hwnd);
+    let _ = unsafe {
+        SetWindowPos(
+            cam,
+            HWND_TOP,
+            120,
+            120,
+            0,
+            0,
+            SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+    };
+    let _ = unsafe { ShowWindow(cam, SW_RESTORE) };
+}
+
+pub fn tuck_camera_behind(cam_hwnd: isize) {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return;
+    }
+    let cam = HWND(cam_hwnd as *mut _);
+    let _ = unsafe { ShowWindow(cam, SW_RESTORE) };
+    let _ = unsafe {
+        SetWindowPos(
+            cam,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+pub fn apply_oled_black_titlebar(host_hwnd: isize) {
+    if host_hwnd == 0 || !is_window_valid(host_hwnd) {
+        return;
+    }
+    let hwnd = HWND(host_hwnd as *mut _);
+    let dark: i32 = 1;
+    let pure_black: u32 = 0x0000_0000;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4),
+        )
+    };
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const pure_black).cast(),
+            u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4),
+        )
+    };
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const pure_black).cast(),
+            u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4),
+        )
+    };
+    let corner_pref = DWMWCP_ROUND.0;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const corner_pref).cast(),
+            u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4),
+        )
+    };
+}
+
+pub fn send_window_to_background_no_activate(host_hwnd: isize) {
+    if host_hwnd == 0 || !is_window_valid(host_hwnd) {
+        return;
+    }
+    let _ = unsafe {
+        SetWindowPos(
+            HWND(host_hwnd as *mut _),
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+pub fn minimize_camera_window(cam_hwnd: isize) {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return;
+    }
+    let _ = unsafe { ShowWindow(HWND(cam_hwnd as *mut _), SW_MINIMIZE) };
+}
+
+pub fn focus_camera_window(cam_hwnd: isize) {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return;
+    }
+    let cam = HWND(cam_hwnd as *mut _);
+    let _ = unsafe { ShowWindow(cam, SW_RESTORE) };
+    let _ = unsafe { SetForegroundWindow(cam) };
+}
+
+pub fn post_wm_close(cam_hwnd: isize) -> bool {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return false;
+    }
+    unsafe { PostMessageW(HWND(cam_hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() }
+}
+
+unsafe extern "system" fn enum_obs_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let found = &mut *(lparam.0 as *mut isize);
+    if !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let title = read_window_text(hwnd);
+    if title.starts_with("OBS ") || title.contains("OBS Studio") {
+        let cls = read_class_name(hwnd);
+        if cls.contains("Qt") {
+            *found = hwnd.0 as isize;
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+pub fn launch_or_focus_obs(obs_path: &str, obs_args: &[String]) -> Result<String, String> {
+    let mut existing_hwnd: isize = 0;
+    let _ = unsafe {
+        EnumWindows(
+            Some(enum_obs_window_proc),
+            LPARAM((&raw mut existing_hwnd) as isize),
+        )
+    };
+    if existing_hwnd != 0 {
+        let h = HWND(existing_hwnd as *mut _);
+        let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+        let _ = unsafe { SetForegroundWindow(h) };
+        return Ok("OBS Studio is already running — bringing OBS to front.".to_string());
+    }
+
+    if obs_path.trim().is_empty() || !Path::new(obs_path).exists() {
+        return Err(
+            "obs64.exe was not found. Locate OBS Studio in Settings -> Tool Paths.".to_string(),
+        );
+    }
+
+    let mut cmd = Command::new(obs_path);
+    cmd.args(obs_args);
+    if let Some(parent) = Path::new(obs_path).parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Could not launch OBS Studio: {e}"))?;
+
+    let args_note = if obs_args.is_empty() {
+        ".".to_string()
+    } else {
+        format!(" ({}).", command_builder::join_arguments(obs_args))
+    };
+    Ok(format!("Launched OBS Studio automatically{args_note}"))
+}
+
+pub fn create_desktop_and_start_menu_shortcuts() -> Result<String, String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Could not determine current executable path: {e}"))?;
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let work_dir = exe_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_string());
+
+    let desktop_dir =
+        dirs::desktop_dir().ok_or_else(|| "Desktop folder could not be resolved.".to_string())?;
+    let start_menu_dir = dirs::data_dir()
+        .map(|d| {
+            d.join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+        })
+        .ok_or_else(|| "Start Menu folder could not be resolved.".to_string())?;
+
+    let _ = std::fs::create_dir_all(&desktop_dir);
+    let _ = std::fs::create_dir_all(&start_menu_dir);
+
+    let desktop_lnk = desktop_dir.join("Scrcpy Cam Studio.lnk");
+    let start_lnk = start_menu_dir.join("Scrcpy Cam Studio.lnk");
+
+    let icon_loc = {
+        let cfg = crate::storage::load_config();
+        let custom_ico = crate::storage::custom_app_icon_ico_file();
+        if cfg.use_preview_as_app_icon && custom_ico.exists() {
+            format!("{},0", custom_ico.to_string_lossy())
+        } else {
+            format!("{exe_str},0")
+        }
+    };
+
+    let script = r#"
+$sh = New-Object -ComObject WScript.Shell
+foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
+    if (-not [string]::IsNullOrWhiteSpace($p)) {
+        $sc = $sh.CreateShortcut($p)
+        $sc.TargetPath = $env:SCS_EXE
+        $sc.WorkingDirectory = $env:SCS_DIR
+        $sc.IconLocation = $env:SCS_ICON
+        $sc.Description = "Scrcpy Cam Studio - Phone Camera for OBS & YouTube"
+        $sc.Save()
+    }
+}
+"#;
+
+    let mut cmd = Command::new("powershell");
+    configure_std_no_window(&mut cmd);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ])
+    .env("SCS_EXE", &exe_str)
+    .env("SCS_DIR", &work_dir)
+    .env("SCS_ICON", &icon_loc)
+    .env("SCS_LNK_1", desktop_lnk.to_string_lossy().as_ref())
+    .env("SCS_LNK_2", start_lnk.to_string_lossy().as_ref());
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to invoke PowerShell shortcut helper: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Shortcut creation failed.".to_string()
+        } else {
+            err
+        });
+    }
+
+    Ok("Added to Desktop and Start Menu! Search \"Scrcpy Cam Studio\" in Windows Start, or right-click to Pin to Taskbar.".to_string())
+}
+
+pub fn update_existing_shortcuts_icon(ico_path: Option<&Path>) -> Result<usize, String> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Could not determine current executable path: {e}"))?;
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    let icon_loc = match ico_path {
+        Some(p) if p.exists() => format!("{},0", p.to_string_lossy()),
+        _ => format!("{exe_str},0"),
+    };
+
+    let mut existing: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(desktop) = dirs::desktop_dir() {
+        let p = desktop.join("Scrcpy Cam Studio.lnk");
+        if p.exists() {
+            existing.push(p);
+        }
+    }
+    if let Some(roaming) = dirs::data_dir() {
+        let p = roaming
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Scrcpy Cam Studio.lnk");
+        if p.exists() {
+            existing.push(p);
+        }
+    }
+    if existing.is_empty() {
+        return Ok(0);
+    }
+
+    let script = r#"
+$sh = New-Object -ComObject WScript.Shell
+foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
+    if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path $p)) {
+        $sc = $sh.CreateShortcut($p)
+        $sc.IconLocation = $env:SCS_ICON
+        $sc.Save()
+    }
+}
+"#;
+    let mut cmd = Command::new("powershell");
+    configure_std_no_window(&mut cmd);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        script,
+    ])
+    .env("SCS_ICON", &icon_loc)
+    .env(
+        "SCS_LNK_1",
+        existing
+            .first()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    )
+    .env(
+        "SCS_LNK_2",
+        existing
+            .get(1)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to update shortcut icon: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Shortcut icon update failed.".to_string()
+        } else {
+            err
+        });
+    }
+    Ok(existing.len())
+}
+
+struct CaptureDcGuard {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old_obj: HGDIOBJ,
+}
+
+impl Drop for CaptureDcGuard {
+    fn drop(&mut self) {
+        if !self.mem_dc.is_invalid() {
+            if !self.old_obj.is_invalid() {
+                let _ = unsafe { SelectObject(self.mem_dc, self.old_obj) };
+            }
+            if !self.bmp.is_invalid() {
+                let _ = unsafe { DeleteObject(self.bmp) };
+            }
+            let _ = unsafe { DeleteDC(self.mem_dc) };
+        }
+        if !self.screen_dc.is_invalid() {
+            let _ = unsafe { ReleaseDC(HWND::default(), self.screen_dc) };
+        }
+    }
+}
+
+pub fn capture_window_png(cam_hwnd: isize, out_path: &Path) -> Result<(u32, u32), String> {
+    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+        return Err("Camera preview window is not active yet.".to_string());
+    }
+    let hwnd = HWND(cam_hwnd as *mut _);
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return Err(
+            "Camera window is minimized. Keep it docked or visible to click a photo.".to_string(),
+        );
+    }
+
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return Err("Could not read camera preview dimensions.".to_string());
+    }
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    if width <= 8 || height <= 8 {
+        return Err("Camera preview window is currently too small to capture.".to_string());
+    }
+
+    let w_u32 = u32::try_from(width).map_err(|_| "Invalid camera frame width.".to_string())?;
+    let h_u32 = u32::try_from(height).map_err(|_| "Invalid camera frame height.".to_string())?;
+
+    let screen_dc = unsafe { GetDC(HWND::default()) };
+    if screen_dc.is_invalid() {
+        return Err("Failed to acquire screen device context.".to_string());
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_invalid() {
+        let _ = unsafe { ReleaseDC(HWND::default(), screen_dc) };
+        return Err("Failed to create memory bitmap context.".to_string());
+    }
+    let bmp = unsafe { CreateCompatibleBitmap(screen_dc, width, height) };
+    if bmp.is_invalid() {
+        let _ = unsafe { DeleteDC(mem_dc) };
+        let _ = unsafe { ReleaseDC(HWND::default(), screen_dc) };
+        return Err("Failed to allocate capture bitmap.".to_string());
+    }
+    let old_obj = unsafe { SelectObject(mem_dc, bmp) };
+    let guard = CaptureDcGuard {
+        screen_dc,
+        mem_dc,
+        bmp,
+        old_obj,
+    };
+
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+            biWidth: width,
+            biHeight: -height, // top-down scanlines
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let byte_len = (w_u32 as usize)
+        .checked_mul(h_u32 as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Capture buffer size overflow.".to_string())?;
+    let mut pixels = vec![0u8; byte_len];
+
+    // Prefer PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) so DWM/Direct3D content captures cleanly
+    let printed = unsafe { PrintWindow(hwnd, guard.mem_dc, PRINT_WINDOW_FLAGS(3)) }.as_bool();
+    let mut read_ok = if printed {
+        let lines = unsafe {
+            GetDIBits(
+                guard.mem_dc,
+                guard.bmp,
+                0,
+                h_u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &raw mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        lines > 0
+            && pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .step_by(23)
+                .any(|px| px[0] > 2 || px[1] > 2 || px[2] > 2)
+    } else {
+        false
+    };
+
+    // Fallback to screen-rect BitBlt if hardware swapchain returned black under PrintWindow
+    if !read_ok {
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+            let blt_ok = unsafe {
+                BitBlt(
+                    guard.mem_dc,
+                    0,
+                    0,
+                    width,
+                    height,
+                    guard.screen_dc,
+                    origin.x,
+                    origin.y,
+                    SRCCOPY | CAPTUREBLT,
+                )
+            }
+            .is_ok();
+            if blt_ok {
+                let lines = unsafe {
+                    GetDIBits(
+                        guard.mem_dc,
+                        guard.bmp,
+                        0,
+                        h_u32,
+                        Some(pixels.as_mut_ptr().cast()),
+                        &raw mut bmi,
+                        DIB_RGB_COLORS,
+                    )
+                };
+                read_ok = lines > 0;
+            }
+        }
+    }
+
+    drop(guard);
+
+    if !read_ok {
+        return Err("Failed to capture pixels from the camera window.".to_string());
+    }
+
+    // BGRA -> opaque RGBA
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file =
+        std::fs::File::create(out_path).map_err(|e| format!("Could not save photo file: {e}"))?;
+    let buf_writer = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(buf_writer, w_u32, h_u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("PNG encoder header error: {e}"))?;
+    writer
+        .write_image_data(&pixels)
+        .map_err(|e| format!("PNG encoder write error: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("PNG encoder finish error: {e}"))?;
+
+    Ok((w_u32, h_u32))
+}
+
+fn read_window_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    let slice = &buf[..usize::try_from(len).unwrap_or(0)];
+    OsString::from_wide(slice).to_string_lossy().into_owned()
+}
+
+fn read_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    let slice = &buf[..usize::try_from(len).unwrap_or(0)];
+    OsString::from_wide(slice).to_string_lossy().into_owned()
+}
+
+#[allow(dead_code)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}

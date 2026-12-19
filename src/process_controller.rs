@@ -1,0 +1,955 @@
+use crate::command_builder::{self, quote_arg};
+use crate::error::{AppError, AppResult};
+use crate::models::{CameraInfo, DeviceInfo, ProbeResult, ResolvedBinaries, StudioSettings};
+use crate::parsers;
+use crate::platform::{self, DetectedWindowInfo, DockedGeometry, OwnedJobObject};
+use crate::storage;
+use regex::Regex;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, Mutex};
+
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    Log {
+        level: String,
+        message: String,
+    },
+    StateChanged {
+        running: bool,
+        recording: bool,
+        launched_without_obs: bool,
+        status_text: String,
+    },
+    CameraWindowDetected(Option<DetectedWindowInfo>),
+    RecordingFinished(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub async fn run_tool_async(exe_path: &str, args: &[&str], timeout_ms: u64) -> ToolOutput {
+    if exe_path.trim().is_empty() || !Path::new(exe_path).is_file() {
+        return ToolOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: format!("Binary not found: {exe_path}"),
+        };
+    }
+
+    let mut cmd = Command::new(exe_path);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = Path::new(exe_path).parent() {
+        cmd.current_dir(dir);
+    }
+    platform::configure_no_window(&mut cmd);
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), cmd.output()).await {
+        Ok(Ok(out)) => ToolOutput {
+            exit_code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Ok(Err(e)) => ToolOutput {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: e.to_string(),
+        },
+        Err(_) => ToolOutput {
+            exit_code: -2,
+            stdout: String::new(),
+            stderr: "Timed out.".to_string(),
+        },
+    }
+}
+
+pub async fn scan_adb_devices(adb_path: &str) -> Result<Vec<DeviceInfo>, String> {
+    if adb_path.trim().is_empty() || !Path::new(adb_path).is_file() {
+        return Err("ADB binary not found".to_string());
+    }
+    let out = run_tool_async(adb_path, &["devices", "-l"], 5000).await;
+    if out.exit_code == -1 || out.exit_code == -2 {
+        return Err(out.stderr);
+    }
+    Ok(parsers::parse_adb_devices(&out.stdout))
+}
+
+fn build_device_flag_args(settings: &StudioSettings) -> Vec<String> {
+    if !settings.serial.trim().is_empty() {
+        vec!["-s".to_string(), settings.serial.trim().to_string()]
+    } else if settings.connection_mode == "usb" {
+        vec!["-d".to_string()]
+    } else if settings.connection_mode == "tcpip" {
+        vec!["-e".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+pub async fn probe_cameras_quick(
+    settings: &StudioSettings,
+    bins: &ResolvedBinaries,
+) -> Vec<CameraInfo> {
+    if bins.scrcpy_path.trim().is_empty() || !Path::new(&bins.scrcpy_path).is_file() {
+        return Vec::new();
+    }
+
+    let dev_flags = build_device_flag_args(settings);
+    let mut cam_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
+    cam_args.extend(["--video-source=camera", "--list-cameras"]);
+
+    let mut size_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
+    size_args.extend(["--video-source=camera", "--list-camera-sizes"]);
+
+    let cam_out = run_tool_async(&bins.scrcpy_path, &cam_args, 8000).await;
+    let cam_text = format!("{}\n{}", cam_out.stdout, cam_out.stderr);
+    let mut cams = parsers::parse_cameras(&cam_text);
+
+    let size_out = run_tool_async(&bins.scrcpy_path, &size_args, 8000).await;
+    let size_text = format!("{}\n{}", size_out.stdout, size_out.stderr);
+    if cams.is_empty() {
+        cams = parsers::parse_cameras(&size_text);
+    }
+    parsers::attach_camera_sizes(&mut cams, &size_text);
+    cams
+}
+
+pub async fn probe_device_full(settings: &StudioSettings, bins: &ResolvedBinaries) -> ProbeResult {
+    let mut res = ProbeResult::default();
+    if bins.scrcpy_path.trim().is_empty() || !Path::new(&bins.scrcpy_path).is_file() {
+        res.ok = false;
+        res.error_message =
+            "scrcpy.exe not found. Please locate or download scrcpy first.".to_string();
+        return res;
+    }
+
+    let dev_flags = build_device_flag_args(settings);
+    let mut cam_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
+    cam_args.extend(["--video-source=camera", "--list-cameras"]);
+    let mut size_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
+    size_args.extend(["--video-source=camera", "--list-camera-sizes"]);
+    let mut enc_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
+    enc_args.push("--list-encoders");
+
+    let cam_run = run_tool_async(&bins.scrcpy_path, &cam_args, 15000).await;
+    let size_run = run_tool_async(&bins.scrcpy_path, &size_args, 15000).await;
+    let enc_run = run_tool_async(&bins.scrcpy_path, &enc_args, 15000).await;
+
+    let cam_text = format!("{}\n{}", cam_run.stdout, cam_run.stderr)
+        .trim()
+        .to_string();
+    let size_text = format!("{}\n{}", size_run.stdout, size_run.stderr)
+        .trim()
+        .to_string();
+    let enc_text = format!("{}\n{}", enc_run.stdout, enc_run.stderr)
+        .trim()
+        .to_string();
+
+    let mut cams = parsers::parse_cameras(&cam_text);
+    if cams.is_empty() {
+        cams = parsers::parse_cameras(&size_text);
+    }
+    parsers::attach_camera_sizes(&mut cams, &size_text);
+    let (v_enc, a_enc) = parsers::parse_encoders(&enc_text);
+
+    res.cameras = cams;
+    res.video_encoders = v_enc;
+    res.audio_encoders = a_enc;
+    res.raw_output = format!(
+        "=== CAMERAS ===\r\n{cam_text}\r\n\r\n=== CAMERA SIZES ===\r\n{size_text}\r\n\r\n=== ENCODERS ===\r\n{enc_text}"
+    );
+    res.ok = !res.cameras.is_empty();
+    if !res.ok {
+        res.error_message = if cam_text.is_empty() {
+            "No cameras returned. Ensure phone is unlocked, USB Debugging is authorized, and Android is 12+."
+                .to_string()
+        } else {
+            cam_text
+        };
+    }
+    res
+}
+
+pub async fn remux_recording_faststart(ffmpeg_path: &str, input_path: &str) -> AppResult<String> {
+    if ffmpeg_path.trim().is_empty() || !Path::new(ffmpeg_path).is_file() {
+        return Err(AppError::Message(
+            "ffmpeg not found. Set ffmpeg path in Settings -> Tool Paths.".to_string(),
+        ));
+    }
+
+    let in_p = Path::new(input_path);
+    let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
+    let stem = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let out_path = parent.join(format!("{stem}_YouTube.mp4"));
+    let out_str = out_path.to_string_lossy().into_owned();
+
+    let out = run_tool_async(
+        ffmpeg_path,
+        &[
+            "-y",
+            "-i",
+            input_path,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            &out_str,
+        ],
+        120_000,
+    )
+    .await;
+
+    if out.exit_code == 0 {
+        Ok(out_str)
+    } else {
+        Err(AppError::Process(format!(
+            "FFmpeg remux failed: {}",
+            out.stderr.trim()
+        )))
+    }
+}
+
+pub async fn export_graded_recording(
+    ffmpeg_path: &str,
+    input_path: &str,
+    cube_lut_path: &str,
+) -> AppResult<String> {
+    if ffmpeg_path.trim().is_empty() || !Path::new(ffmpeg_path).is_file() {
+        return Err(AppError::Message(
+            "ffmpeg not found. Set ffmpeg path in Settings -> Tool Paths.".to_string(),
+        ));
+    }
+    if cube_lut_path.trim().is_empty() || !Path::new(cube_lut_path).is_file() {
+        return Err(AppError::Message(
+            "Active color grade LUT file is missing.".to_string(),
+        ));
+    }
+
+    let in_p = Path::new(input_path);
+    let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
+    let stem = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let out_path = parent.join(format!("{stem}_Graded.mp4"));
+    let out_str = out_path.to_string_lossy().into_owned();
+
+    let escaped = cube_lut_path
+        .replace('\\', "/")
+        .replace(':', "\\:")
+        .replace('\'', "\\'");
+    let vf = format!("lut3d=file='{escaped}':interp=tetrahedral");
+
+    let out = run_tool_async(
+        ffmpeg_path,
+        &[
+            "-y",
+            "-i",
+            input_path,
+            "-vf",
+            &vf,
+            "-c:v",
+            "libx264",
+            "-crf",
+            "18",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            &out_str,
+        ],
+        180_000,
+    )
+    .await;
+
+    if out.exit_code == 0 {
+        Ok(out_str)
+    } else {
+        Err(AppError::Process(format!(
+            "FFmpeg graded export failed: {}",
+            out.stderr.trim()
+        )))
+    }
+}
+
+struct ActiveSession {
+    child: Option<Child>,
+    pid: u32,
+    job: Option<OwnedJobObject>,
+    camera_hwnd: isize,
+    original_cam_style: isize,
+    geometry: DockedGeometry,
+    is_embedded: bool,
+    is_recording: bool,
+    launched_without_obs: bool,
+    started_at: Instant,
+    stopping: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub struct ScrcpyManager {
+    inner: Arc<Mutex<Option<ActiveSession>>>,
+    events_tx: mpsc::UnboundedSender<SessionEvent>,
+}
+
+impl ScrcpyManager {
+    pub fn new(events_tx: mpsc::UnboundedSender<SessionEvent>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+            events_tx,
+        }
+    }
+
+    pub async fn is_running(&self) -> bool {
+        let guard = self.inner.lock().await;
+        guard.is_some()
+    }
+
+    pub async fn status_snapshot(&self) -> (bool, bool, bool, Option<Instant>) {
+        let guard = self.inner.lock().await;
+        match guard.as_ref() {
+            Some(s) => (true, s.is_recording, s.is_embedded, Some(s.started_at)),
+            None => (false, false, false, None),
+        }
+    }
+
+    pub async fn docked_hwnd_and_geom(&self) -> Option<(isize, DockedGeometry)> {
+        let guard = self.inner.lock().await;
+        guard.as_ref().and_then(|s| {
+            if s.is_embedded && s.camera_hwnd != 0 {
+                Some((s.camera_hwnd, s.geometry))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub async fn camera_hwnd(&self) -> Option<isize> {
+        let guard = self.inner.lock().await;
+        guard.as_ref().and_then(|s| {
+            if s.camera_hwnd != 0 {
+                Some(s.camera_hwnd)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn emit_log(&self, level: &str, msg: impl Into<String>) {
+        let _ = self.events_tx.send(SessionEvent::Log {
+            level: level.to_string(),
+            message: msg.into(),
+        });
+    }
+
+    fn emit_state(&self, running: bool, recording: bool, launched_without_obs: bool, text: &str) {
+        let _ = self.events_tx.send(SessionEvent::StateChanged {
+            running,
+            recording,
+            launched_without_obs,
+            status_text: text.to_string(),
+        });
+    }
+
+    pub async fn start(
+        &self,
+        settings: StudioSettings,
+        bins: ResolvedBinaries,
+        record_dir: String,
+        probed_cameras: Vec<CameraInfo>,
+        skip_obs_auto_launch: bool,
+    ) -> Result<(), String> {
+        self.start_internal(
+            settings,
+            bins,
+            record_dir,
+            probed_cameras,
+            skip_obs_auto_launch,
+            false,
+        )
+        .await
+    }
+
+    fn start_internal<'a>(
+        &'a self,
+        settings: StudioSettings,
+        bins: ResolvedBinaries,
+        record_dir: String,
+        probed_cameras: Vec<CameraInfo>,
+        skip_obs_auto_launch: bool,
+        is_fallback_retry: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            {
+                let guard = self.inner.lock().await;
+                if guard.is_some() {
+                    return Err(
+                        "A scrcpy camera session is already running. Stop it first.".to_string()
+                    );
+                }
+            }
+
+            if bins.scrcpy_path.trim().is_empty() || !Path::new(&bins.scrcpy_path).is_file() {
+                return Err(
+                    "scrcpy.exe not found. Download scrcpy or point to it in Settings.".to_string(),
+                );
+            }
+
+            let eff_rec_dir = if record_dir.trim().is_empty() {
+                storage::default_recordings_dir()
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                record_dir
+            };
+            if settings.record_enabled {
+                let _ = std::fs::create_dir_all(&eff_rec_dir);
+            }
+
+            let built = command_builder::build_scrcpy_command(
+                &settings,
+                &bins.scrcpy_path,
+                &eff_rec_dir,
+                bins.scrcpy_major,
+                None,
+                Some(&probed_cameras),
+            );
+            self.emit_log("info", format!("Launching: {}", built.full_command_line));
+            for w in &built.warnings {
+                self.emit_log("warn", format!("Heads-up: {w}"));
+            }
+
+            let mut cmd = Command::new(&bins.scrcpy_path);
+            cmd.args(&built.args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(dir) = Path::new(&bins.scrcpy_path).parent() {
+                cmd.current_dir(dir);
+            }
+            if !bins.adb_path.trim().is_empty() && Path::new(&bins.adb_path).is_file() {
+                cmd.env("ADB", &bins.adb_path);
+            }
+            platform::configure_no_window(&mut cmd);
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to start scrcpy: {e}"))?;
+            let pid = child.id().unwrap_or(0);
+
+            let job = match OwnedJobObject::new() {
+                Ok(j) => {
+                    if pid > 0 {
+                        let _ = j.assign_pid(pid);
+                    }
+                    Some(j)
+                }
+                Err(_) => None,
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let ready_signaled = Arc::new(AtomicBool::new(false));
+            let stopping = Arc::new(AtomicBool::new(false));
+            let rec_path = built.record_file_path.clone();
+
+            let without_obs = skip_obs_auto_launch || !settings.auto_open_obs;
+            {
+                let mut guard = self.inner.lock().await;
+                *guard = Some(ActiveSession {
+                    child: Some(child),
+                    pid,
+                    job,
+                    camera_hwnd: 0,
+                    original_cam_style: 0,
+                    geometry: DockedGeometry::default(),
+                    is_embedded: false,
+                    is_recording: settings.record_enabled,
+                    launched_without_obs: without_obs,
+                    started_at: Instant::now(),
+                    stopping: Arc::clone(&stopping),
+                });
+            }
+
+            self.emit_state(
+                true,
+                settings.record_enabled,
+                without_obs,
+                if settings.record_enabled {
+                    "STARTING REC..."
+                } else {
+                    "WAITING FOR CAMERA..."
+                },
+            );
+
+            // Pipe stdout/stderr without blocking UI
+            if let Some(out) = stdout {
+                let tx = self.events_tx.clone();
+                tokio::spawn(pipe_log_stream(out, false, tx));
+            }
+            if let Some(err) = stderr {
+                let tx = self.events_tx.clone();
+                tokio::spawn(pipe_log_stream(err, true, tx));
+            }
+
+            // Watch SDL_app window emergence
+            if pid > 0 {
+                let mgr = self.clone();
+                let s_clone = settings.clone();
+                let b_clone = bins.clone();
+                let ready_flag = Arc::clone(&ready_signaled);
+                tokio::spawn(async move {
+                    if s_clone.no_playback {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        if mgr.is_running().await && !ready_flag.swap(true, Ordering::SeqCst) {
+                            mgr.emit_log(
+                                "success",
+                                "Phone camera stream is live (headless recording).",
+                            );
+                            mgr.emit_state(
+                                true,
+                                s_clone.record_enabled,
+                                without_obs,
+                                if s_clone.record_enabled {
+                                    "REC + LIVE"
+                                } else {
+                                    "LIVE FOR OBS"
+                                },
+                            );
+                        }
+                        return;
+                    }
+
+                    for _ in 0..60 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if !mgr.is_running().await {
+                            return;
+                        }
+                        let win = tokio::task::spawn_blocking(move || {
+                            platform::find_camera_window_for_pid(pid)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(w) = win {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            if !mgr.is_running().await {
+                                return;
+                            }
+                            let refreshed = tokio::task::spawn_blocking(move || {
+                                platform::find_camera_window_for_pid(pid)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(w);
+
+                            let cam_size = s_clone.camera_size.clone();
+                            let cap_ori = s_clone.capture_orientation.clone();
+                            let hwnd = refreshed.handle;
+                            let geom = tokio::task::spawn_blocking(move || {
+                                platform::ensure_obs_capturable_style(hwnd);
+                                platform::capture_native_geometry(hwnd, &cam_size, &cap_ori)
+                            })
+                            .await
+                            .unwrap_or_default();
+
+                            if ready_flag.swap(true, Ordering::SeqCst) {
+                                return;
+                            }
+                            {
+                                let mut guard = mgr.inner.lock().await;
+                                if let Some(sess) = guard.as_mut() {
+                                    sess.camera_hwnd = hwnd;
+                                    sess.geometry = geom;
+                                }
+                            }
+
+                            let aspect = if geom.native_client_aspect > 0.0 {
+                                geom.native_client_aspect
+                            } else {
+                                16.0 / 9.0
+                            };
+                            mgr.emit_log(
+                                "success",
+                                format!(
+                                    "Camera window live: {} (Class: {}, Aspect: {aspect:.3}:1)",
+                                    refreshed.obs_display_target(),
+                                    refreshed.class_name
+                                ),
+                            );
+
+                            match s_clone.camera_window_mode {
+                                crate::models::WindowMode::Tuck => {
+                                    tokio::task::spawn_blocking(move || {
+                                        platform::tuck_camera_behind(hwnd);
+                                    });
+                                }
+                                crate::models::WindowMode::Minimize => {
+                                    tokio::task::spawn_blocking(move || {
+                                        platform::minimize_camera_window(hwnd);
+                                    });
+                                }
+                                _ => {}
+                            }
+
+                            let _ = mgr
+                                .events_tx
+                                .send(SessionEvent::CameraWindowDetected(Some(refreshed)));
+                            mgr.emit_state(
+                                true,
+                                s_clone.record_enabled,
+                                without_obs,
+                                if s_clone.record_enabled {
+                                    "REC + LIVE"
+                                } else {
+                                    "LIVE FOR OBS"
+                                },
+                            );
+
+                            if s_clone.auto_open_obs
+                                && !s_clone.no_playback
+                                && !skip_obs_auto_launch
+                            {
+                                let obs_args: Vec<String> = command_builder::tokenize_args(
+                                    &command_builder::build_obs_arguments(&s_clone),
+                                );
+                                let obs_path = b_clone.obs_path.clone();
+                                let obs_res = tokio::task::spawn_blocking(move || {
+                                    platform::launch_or_focus_obs(&obs_path, &obs_args)
+                                })
+                                .await
+                                .ok();
+                                if let Some(Ok(msg)) = obs_res {
+                                    mgr.emit_log("success", msg);
+                                } else if let Some(Err(msg)) = obs_res {
+                                    mgr.emit_log("warn", msg);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+
+            // Wait watcher: tracks process exit cleanly + triggers safe-mode retry if needed
+            let mgr_exit = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let exited = {
+                        let mut guard = mgr_exit.inner.lock().await;
+                        match guard.as_mut() {
+                            Some(sess) if sess.pid == pid => match sess.child.as_mut() {
+                                Some(ch) => match ch.try_wait() {
+                                    Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+                                    Ok(None) => None,
+                                    Err(_) => Some(-1),
+                                },
+                                None => Some(0),
+                            },
+                            _ => return,
+                        }
+                    };
+
+                    if let Some(code) = exited {
+                        let was_rec = settings.record_enabled;
+                        let was_ready = ready_signaled.load(Ordering::SeqCst);
+                        let was_stopping = stopping.load(Ordering::SeqCst);
+
+                        if was_stopping {
+                            // stop() already owns teardown and state reset cleanly
+                            return;
+                        }
+
+                        mgr_exit.emit_log(
+                            if code == 0 { "info" } else { "error" },
+                            format!("scrcpy exited (code={code})."),
+                        );
+
+                        if was_rec && !rec_path.is_empty() && Path::new(&rec_path).exists() {
+                            mgr_exit.emit_log("success", format!("Recording saved: {rec_path}"));
+                            let _ = mgr_exit
+                                .events_tx
+                                .send(SessionEvent::RecordingFinished(rec_path.clone()));
+                        }
+
+                        {
+                            let mut guard = mgr_exit.inner.lock().await;
+                            if guard.as_ref().is_some_and(|s| s.pid == pid) {
+                                *guard = None;
+                            }
+                        }
+                        let _ = mgr_exit
+                            .events_tx
+                            .send(SessionEvent::CameraWindowDetected(None));
+
+                        if code != 0 && !was_ready && !is_fallback_retry {
+                            mgr_exit.emit_log(
+                            "warn",
+                            format!(
+                                "Camera launch failed on this phone (exit code {code}) — automatically retrying with safe compatible settings..."
+                            ),
+                        );
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let safe = command_builder::build_safe_fallback_settings(
+                                &settings,
+                                Some(&probed_cameras),
+                            );
+                            if let Err(err) = mgr_exit
+                                .start_internal(
+                                    safe,
+                                    bins,
+                                    eff_rec_dir,
+                                    probed_cameras,
+                                    skip_obs_auto_launch,
+                                    true,
+                                )
+                                .await
+                            {
+                                mgr_exit.emit_log("error", err);
+                                mgr_exit.emit_state(false, false, false, "IDLE");
+                            }
+                            return;
+                        }
+
+                        mgr_exit.emit_state(false, false, false, "IDLE");
+                        return;
+                    }
+                }
+            });
+
+            Ok(())
+        })
+    }
+
+    pub async fn stop(&self) {
+        let (mut child_opt, cam_hwnd, was_without_obs) = {
+            let mut guard = self.inner.lock().await;
+            let Some(sess) = guard.as_mut() else {
+                return;
+            };
+            sess.stopping.store(true, Ordering::SeqCst);
+            (
+                sess.child.take(),
+                sess.camera_hwnd,
+                sess.launched_without_obs,
+            )
+        };
+
+        self.emit_state(true, false, was_without_obs, "STOPPING...");
+        self.emit_log(
+            "info",
+            "Stopping scrcpy cleanly so MP4/MKV headers finalize...",
+        );
+
+        if let Some(mut ch) = child_opt.take() {
+            if cam_hwnd != 0 {
+                let _ =
+                    tokio::task::spawn_blocking(move || platform::post_wm_close(cam_hwnd)).await;
+            }
+            if tokio::time::timeout(Duration::from_secs(4), ch.wait())
+                .await
+                .is_err()
+            {
+                self.emit_log("warn", "Graceful stop timed out; forcing process close...");
+                let _ = ch.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), ch.wait()).await;
+            }
+        }
+
+        let mut guard = self.inner.lock().await;
+        if let Some(mut sess) = guard.take() {
+            sess.job.take();
+        }
+        let _ = self
+            .events_tx
+            .send(SessionEvent::CameraWindowDetected(None));
+        self.emit_state(false, false, false, "IDLE");
+    }
+
+    pub async fn restart(
+        &self,
+        settings: StudioSettings,
+        bins: ResolvedBinaries,
+        record_dir: String,
+        probed_cameras: Vec<CameraInfo>,
+    ) -> Result<(), String> {
+        self.emit_log(
+            "info",
+            "Restarting camera with new resolution/preset (keeping locked OBS window title)...",
+        );
+        self.stop().await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.start(settings, bins, record_dir, probed_cameras, true)
+            .await
+    }
+
+    pub async fn embed_camera_window(
+        &self,
+        host_hwnd: isize,
+        sx: i32,
+        sy: i32,
+        w: i32,
+        h: i32,
+    ) -> bool {
+        let mut guard = self.inner.lock().await;
+        let Some(sess) = guard.as_mut() else {
+            return false;
+        };
+        if sess.camera_hwnd == 0 && sess.pid > 0 {
+            if let Some(win) = platform::find_camera_window_for_pid(sess.pid) {
+                sess.camera_hwnd = win.handle;
+            }
+        }
+        if sess.camera_hwnd == 0 {
+            return false;
+        }
+        let cam = sess.camera_hwnd;
+        let geom = sess.geometry;
+        let orig = platform::embed_camera_window(cam, host_hwnd, sx, sy, w, h, geom);
+        if let Some(style) = orig {
+            if sess.original_cam_style == 0 {
+                sess.original_cam_style = style;
+            }
+            sess.is_embedded = true;
+            self.emit_log(
+                "success",
+                "Docked live camera inside Studio stage at native aspect ratio (OBS-safe).",
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn align_docked(
+        &self,
+        host_hwnd: isize,
+        sx: i32,
+        sy: i32,
+        w: i32,
+        h: i32,
+        show_on_top: bool,
+        host_minimized: bool,
+    ) {
+        if let Some((cam, geom)) = self.docked_hwnd_and_geom().await {
+            platform::align_docked_camera(
+                cam,
+                host_hwnd,
+                sx,
+                sy,
+                w,
+                h,
+                geom,
+                show_on_top,
+                host_minimized,
+            );
+        }
+    }
+
+    pub async fn undock(&self) {
+        let (cam, orig) = {
+            let mut guard = self.inner.lock().await;
+            let Some(sess) = guard.as_mut() else {
+                return;
+            };
+            if !sess.is_embedded || sess.camera_hwnd == 0 {
+                return;
+            }
+            sess.is_embedded = false;
+            (sess.camera_hwnd, sess.original_cam_style)
+        };
+        platform::undock_camera_window(cam, orig);
+        self.emit_log(
+            "info",
+            "Popped camera window out as a standalone floating window.",
+        );
+    }
+
+    pub async fn focus_camera(&self) {
+        self.undock().await;
+        let guard = self.inner.lock().await;
+        if let Some(sess) = guard.as_ref() {
+            if sess.camera_hwnd != 0 {
+                platform::focus_camera_window(sess.camera_hwnd);
+            }
+        }
+    }
+
+    pub async fn launch_obs_only(
+        &self,
+        settings: &StudioSettings,
+        obs_path: &str,
+    ) -> Result<String, String> {
+        let obs_args =
+            command_builder::tokenize_args(&command_builder::build_obs_arguments(settings));
+        let path = obs_path.to_string();
+        let res =
+            tokio::task::spawn_blocking(move || platform::launch_or_focus_obs(&path, &obs_args))
+                .await
+                .map_err(|e| format!("Failed to spawn OBS task: {e}"))?;
+        match &res {
+            Ok(msg) => self.emit_log("success", msg),
+            Err(msg) => self.emit_log("warn", msg),
+        }
+        res
+    }
+}
+
+async fn pipe_log_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    is_err: bool,
+    tx: mpsc::UnboundedSender<SessionEvent>,
+) {
+    static RX_ERR: OnceLock<Option<Regex>> = OnceLock::new();
+    static RX_WARN: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let rx_err = RX_ERR
+        .get_or_init(|| Regex::new(r"(?i)\bERROR\b").ok())
+        .as_ref();
+    let rx_warn = RX_WARN
+        .get_or_init(|| Regex::new(r"(?i)\bWARN\b").ok())
+        .as_ref();
+
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let level = if rx_err.is_some_and(|r| r.is_match(trimmed)) {
+            "error"
+        } else if rx_warn.is_some_and(|r| r.is_match(trimmed)) {
+            "warn"
+        } else if trimmed.to_lowercase().contains("recording complete") {
+            "success"
+        } else if is_err {
+            "warn"
+        } else {
+            "info"
+        };
+        let _ = tx.send(SessionEvent::Log {
+            level: level.to_string(),
+            message: line,
+        });
+    }
+}
+
+pub fn full_command_line_quote_note(exe: &str, args: &[String]) -> String {
+    format!(
+        "{} {}",
+        quote_arg(exe),
+        command_builder::join_arguments(args)
+    )
+}
