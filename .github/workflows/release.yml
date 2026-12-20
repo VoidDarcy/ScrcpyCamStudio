@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.1)'
+        description: 'Release tag (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.1'
+        default: 'v1.1.0'
         type: string
       prerelease:
         description: 'Mark as pre-release?'
@@ -94,7 +94,7 @@ jobs:
 
           $tag = $env:RELEASE_TAG
           $ver = ($tag -replace '^v', '') -replace '-.*$', ''
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.0.1" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.0" }
 
           $portableName = "ScrcpyCamStudio-$tag-Portable.exe"
           $portablePath = Join-Path $releaseDir $portableName
@@ -142,12 +142,11 @@ jobs:
           - Official ``scrcpy`` downloads automatically on first use if not already installed on your PC.
           - Includes **Pro Color Grade** (WebGL2 preview, 3-way wheels, ``.cube`` 3D LUTs, OBS sync, interactive 3D layer stack), **Standalone Photos Mode** (fullscreen WebCodecs viewfinder), and **Custom SVG Preview Canvas** with optional app-icon sync.
 
-          ### Security, Privacy & Performance Hardening
-          - Enabled ``tauri/custom-protocol``, ``strip = true``, ``debug = false``, and ``--remap-path-prefix`` so zero build-machine paths are embedded in release executables (verified automatically in CI).
-          - Enabled a strict Content Security Policy (CSP), full ``.svg`` upload/mascot sanitization, ``.cube`` 3D LUT bounds validation (16 MB / 65³ cap), canonical ``delete_recording`` containment, ``adb shell`` argument sanitization, FFmpeg filtergraph & ``.bat`` escaping, and ``.ico`` validation for shortcut updates.
-          - Hardened auto-provisioning with HTTPS-only ``Genymobile/scrcpy`` URL allowlisting, SHA-256 verification (``digest`` / ``SHA256SUMS.txt``), archive/zip-bomb caps, symlink skipping, and GitHub API rate-limit redirect fallback.
-          - Replaced 4-second ``adb devices`` polling with event-driven ``host:track-devices`` (exponential backoff) and notification-gated the dock guard for zero idle wakeups; added ``kill_on_drop(true)``, atomic config/preset & FFmpeg temp writes, multi-device ``-s <serial>`` targeting, multi-monitor-safe undock, ``try/finally`` WebCodecs ``VideoFrame.close()``, WebGL2 disposal/context-loss handling, and hidden-tab GPU pause.
-          - Updated ``README.md`` with full prerequisites (including Android 12+ and OBS WebSocket v5), Installer vs. Portable storage details, SmartScreen notice, and a Troubleshooting FAQ.
+          ### What's New in $tag
+          - **Floating Photo Color Grading & Solo-Scrub Preview:** Open Pro Color Grade right over the live Photos viewfinder; dragging any color wheel or slider fades the rest of the sheet fully transparent (keeping only the active control in a frosted translucent outline with flushed readouts) so you can judge grades live.
+          - **Optical 3D Color-Grade Layer Stack:** Spring-animated perspective glass tile displays pure grade-tinted gel on the overhang, pixel-aligned WebGL2 graded output strictly in the overlap region, and raw ungraded preview underneath.
+          - **Studio Creator Tools:** Added **Safe-Frame Guides** (``9:16``, ``4:5``, ``1:1``, ``2.39:1``), **Overexposure Zebras**, **Hold: Raw** instant A/B compare, **Custom Saved Looks**, **OBS Quick Framing Shots** (``Wide``, ``Medium``, ``Tight``, ``Custom``) + OBS Virtual Cam / Record toggles, **Per-Device Profiles**, **Phone Battery/Thermal Telemetry**, **Update Checker**, **Frosted Hover Tooltips**, and **Wireless ADB (Phase 1)** (``1-Click USB -> Wi-Fi`` + 6-digit pairing).
+          - **Fluid Non-Linear Animations & Faster Startup:** Added non-linear GPU-composited transitions across tabs, cards, drawers, pills, countdowns, and framing controls; fixed ``ResizeObserver`` layout loops; parallelized tool discovery, deferred non-critical boot I/O, removed duplicate assets, and enabled full LTO (~573 KB smaller ``.exe``, ~0.5s interactive boot).
           "@
 
           gh release view "$tag" *> $null

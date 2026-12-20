@@ -1,6 +1,8 @@
 use crate::command_builder::{self, quote_arg};
 use crate::error::{AppError, AppResult};
-use crate::models::{CameraInfo, DeviceInfo, ProbeResult, ResolvedBinaries, StudioSettings};
+use crate::models::{
+    CameraInfo, DeviceInfo, PhoneHealth, ProbeResult, ResolvedBinaries, StudioSettings,
+};
 use crate::parsers;
 use crate::platform::{self, DetectedWindowInfo, DockedGeometry, OwnedJobObject};
 use crate::storage;
@@ -85,6 +87,59 @@ pub async fn scan_adb_devices(adb_path: &str) -> Result<Vec<DeviceInfo>, String>
         return Err(out.stderr);
     }
     Ok(parsers::parse_adb_devices(&out.stdout))
+}
+
+pub fn parse_dumpsys_battery(output: &str) -> PhoneHealth {
+    let mut health = PhoneHealth::default();
+    for line in output.lines() {
+        let t = line.trim();
+        let Some((k, v)) = t.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "level" => {
+                if let Ok(lvl) = val.parse::<i32>() {
+                    health.battery_pct = Some(lvl.clamp(0, 100));
+                }
+            }
+            "temperature" => {
+                if let Ok(tenths) = val.parse::<f32>() {
+                    if tenths.is_finite() && (-200.0..=1500.0).contains(&tenths) {
+                        health.temp_c = Some((tenths / 10.0 * 10.0).round() / 10.0);
+                    }
+                }
+            }
+            "ac powered" | "usb powered" | "wireless powered"
+                if val.eq_ignore_ascii_case("true") =>
+            {
+                health.plugged = true;
+            }
+            _ => {}
+        }
+    }
+    health
+}
+
+pub async fn query_phone_health(adb_path: &str, serial: &str) -> PhoneHealth {
+    if adb_path.trim().is_empty() || !Path::new(adb_path).is_file() {
+        return PhoneHealth::default();
+    }
+    let out = if !serial.trim().is_empty() {
+        run_tool_async(
+            adb_path,
+            &["-s", serial.trim(), "shell", "dumpsys", "battery"],
+            3000,
+        )
+        .await
+    } else {
+        run_tool_async(adb_path, &["shell", "dumpsys", "battery"], 3000).await
+    };
+    if out.exit_code != 0 {
+        return PhoneHealth::default();
+    }
+    parse_dumpsys_battery(&out.stdout)
 }
 
 pub fn parse_track_devices_frame_len(header: &[u8; 4]) -> Option<usize> {
@@ -1104,5 +1159,14 @@ mod tests {
         assert_eq!(parse_track_devices_frame_len(b"0000"), Some(0));
         assert_eq!(parse_track_devices_frame_len(b"001a"), Some(26));
         assert_eq!(parse_track_devices_frame_len(b"ZZZZ"), None);
+    }
+
+    #[test]
+    fn parse_dumpsys_battery_extracts_level_temp_and_power() {
+        let sample = "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  level: 84\n  temperature: 345\n";
+        let h = parse_dumpsys_battery(sample);
+        assert_eq!(h.battery_pct, Some(84));
+        assert_eq!(h.temp_c, Some(34.5));
+        assert!(h.plugged);
     }
 }

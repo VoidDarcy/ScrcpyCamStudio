@@ -13,3 +13,4 @@ pub mod process_controller;
 pub mod scrcpy_downloader;
 pub mod storage;
 pub mod tauri_app;
+pub mod wireless_adb;

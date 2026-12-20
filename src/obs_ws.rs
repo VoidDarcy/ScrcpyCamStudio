@@ -707,6 +707,54 @@ impl ObsWsClient {
             (1920, 1200)
         }
     }
+
+    pub async fn get_virtual_cam_active(&self) -> Option<bool> {
+        let resp = self.send_request("GetVirtualCamStatus", None, 2000).await;
+        resp.ok
+            .then(|| resp.data.get("outputActive").and_then(Value::as_bool))
+            .flatten()
+    }
+
+    pub async fn toggle_virtual_cam(&self) -> Result<bool, String> {
+        let resp = self.send_request("ToggleVirtualCam", None, 3000).await;
+        if resp.ok {
+            Ok(resp
+                .data
+                .get("outputActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        } else {
+            Err(if resp.comment.is_empty() {
+                "OBS Virtual Camera toggle failed.".to_string()
+            } else {
+                resp.comment
+            })
+        }
+    }
+
+    pub async fn get_record_active(&self) -> Option<bool> {
+        let resp = self.send_request("GetRecordStatus", None, 2000).await;
+        resp.ok
+            .then(|| resp.data.get("outputActive").and_then(Value::as_bool))
+            .flatten()
+    }
+
+    pub async fn toggle_record(&self) -> Result<bool, String> {
+        let resp = self.send_request("ToggleRecord", None, 3000).await;
+        if resp.ok {
+            Ok(resp
+                .data
+                .get("outputActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
+        } else {
+            Err(if resp.comment.is_empty() {
+                "OBS Recording toggle failed.".to_string()
+            } else {
+                resp.comment
+            })
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,8 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Scrcpy Cam Studio</title>
   <link rel="preload" href="./assets/fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin />
-  <link rel="preload" href="./assets/fonts/BricolageGrotesque-600-Regular.ttf" as="font" type="font/ttf" crossorigin />
-  <link rel="preload" href="./assets/fonts/InstrumentSerif-400-Italic.ttf" as="font" type="font/ttf" crossorigin />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -140,19 +138,27 @@
         <div class="status-pill tools-pill">
           <span id="tools-status-text">Checking tools...</span>
         </div>
+        <div id="phone-health-pill" class="status-pill phone-health-pill hidden" title="Phone battery & temperature">
+          <span id="phone-health-dot" class="dot mint"></span>
+          <span id="phone-health-text">--%</span>
+        </div>
+        <button id="btn-update-pill" type="button" class="status-pill update-pill hidden" title="New Scrcpy Cam Studio release available">
+          <span class="dot amber"></span>
+          <span id="lbl-update-pill">Update</span>
+        </button>
       </div>
 
       <!-- Top Notch Mode Switcher (Videos / Photos) on same level -->
       <div id="mode-notch" class="mode-notch" data-mode="video" role="tablist" aria-label="Studio Mode">
         <span class="notch-slider" aria-hidden="true"></span>
-        <button type="button" class="notch-btn active" data-cammode="video" role="tab" aria-selected="true">
+        <button type="button" class="notch-btn active" data-cammode="video" role="tab" aria-selected="true" title="Switch to Video Studio &amp; OBS controls">
           <span class="icon-swap" aria-hidden="true">
             <svg class="icon icon-outline" viewBox="0 -960 960 960"><path fill="currentColor" d="M140-160q-24 0-42-18t-18-42v-520q0-24 18-42t42-18h520q24 0 42 18t18 42v215l134-134q7-7 16.5-3.46T880-649v338q0 9.92-9.5 13.46Q861-294 854-301L720-435v215q0 24-18 42t-42 18H140Zm0-60h520v-520H140v520Zm0 0v-520 520Z"/></svg>
             <svg class="icon icon-filled" viewBox="0 -960 960 960"><path fill="currentColor" d="M140-160q-24 0-42-18t-18-42v-520q0-24 18-42t42-18h520q24 0 42 18t18 42v215l134-134q7-7 16.5-3.5T880-649v338q0 10-9.5 13.5T854-301L720-435v215q0 24-18 42t-42 18H140Z"/></svg>
           </span>
           <span class="tab-label-wrap"><span class="tab-label-sizer" aria-hidden="true">Videos</span><span class="tab-label-live">Videos</span></span>
         </button>
-        <button type="button" class="notch-btn" data-cammode="photo" role="tab" aria-selected="false">
+        <button type="button" class="notch-btn" data-cammode="photo" role="tab" aria-selected="false" title="Switch to fullscreen standalone Photos camera mode">
           <span class="icon-swap" aria-hidden="true">
             <svg class="icon icon-outline" viewBox="0 -960 960 960"><path fill="currentColor" d="M479.5-267q72.5 0 121.5-49t49-121.5q0-72.5-49-121T479.5-607q-72.5 0-121 48.5t-48.5 121q0 72.5 48.5 121.5t121 49Zm0-60q-47.5 0-78.5-31.5t-31-79q0-47.5 31-78.5t78.5-31q47.5 0 79 31t31.5 78.5q0 47.5-31.5 79t-79 31.5ZM140-120q-24 0-42-18t-18-42v-513q0-23 18-41.5t42-18.5h147l55-66q8-11 20-16t26-5h184q14 0 26 5t20 16l55 66h147q23 0 41.5 18.5T880-693v513q0 24-18.5 42T820-120H140Zm0-60h680v-513H645l-73-87H388l-73 87H140v513Zm340-257Z"/></svg>
             <svg class="icon icon-filled" viewBox="0 -960 960 960"><path fill="currentColor" d="M480-267q72 0 121-49t49-121q0-73-49-121.5T480-607q-73 0-121.5 48.5T310-437q0 72 48.5 121T480-267Zm0-60q-48 0-79-31.5T370-437q0-48 31-79t79-31q47 0 78.5 31t31.5 79q0 47-31.5 78.5T480-327ZM140-120q-24 0-42-18t-18-42v-513q0-23 18-41.5t42-18.5h147l55-66q8-11 20-16t26-5h184q14 0 26 5t20 16l55 66h147q23 0 41.5 18.5T880-693v513q0 24-18.5 42T820-120H140Z"/></svg>
@@ -167,7 +173,7 @@
           <span id="photo-tally-dot" class="dot"></span>
           <span id="photo-status-text">Ready</span>
         </div>
-        <button id="btn-photo-top-action" class="btn btn-primary">
+        <button id="btn-photo-top-action" class="btn btn-primary" title="Start or stop the standalone phone camera feed">
           <svg id="icon-photo-top-action" class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M140-160q-24 0-42-18t-18-42v-520q0-24 18-42t42-18h520q24 0 42 18t18 42v215l134-134q7-7 16.5-3.5T880-649v338q0 10-9.5 13.5T854-301L720-435v215q0 24-18 42t-42 18H140Z"/></svg>
           <span id="label-photo-top-action">Start Photo Camera</span>
         </button>
@@ -213,12 +219,12 @@
           <span id="session-status-text">Ready</span>
           <span id="session-timer" class="font-mono hidden">00:00:00</span>
         </div>
-        <button id="btn-start-cam-only" class="btn">
+        <button id="btn-start-cam-only" class="btn" title="Launch phone camera preview without opening OBS">
           <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M140-160q-24 0-42-18t-18-42v-520q0-24 18-42t42-18h520q24 0 42 18t18 42v215l134-134q7-7 16.5-3.46T880-649v338q0 9.92-9.5 13.46Q861-294 854-301L720-435v215q0 24-18 42t-42 18H140Zm0-60h520v-520H140v520Zm0 0v-520 520Z"/></svg>
           <span>Start Camera</span>
         </button>
-        <button id="btn-open-obs" class="btn">Open OBS</button>
-        <button id="btn-primary-action" class="btn btn-primary">
+        <button id="btn-open-obs" class="btn" title="Launch or focus OBS Studio">Open OBS</button>
+        <button id="btn-primary-action" class="btn btn-primary" title="Start or stop the phone camera stream with OBS integration">
           <svg id="icon-primary-action" class="icon icon-play-lg" viewBox="260 -743 520 520"><path fill="currentColor" d="M320-258v-450q0-14 9-22t21-8q4 0 8 1t8 3l354 226q7 5 10.5 11t3.5 14q0 8-3.5 14T720-458L366-232q-4 2-8 3t-8 1q-12 0-21-8t-9-22Z"/></svg>
           <span id="label-primary-action">Start Camera &amp; OBS</span>
         </button>
@@ -243,8 +249,8 @@
           <h2 id="left-headline" class="font-display">Ready to launch rear camera (16:10)</h2>
           <p id="left-plan">Rear camera · 16:10 @ Auto FPS · Docked in Studio · Opens OBS Studio · Phone mic muted</p>
           <div class="chip-row">
-            <button id="btn-dock-cam" class="btn btn-sm">Dock Camera</button>
-            <button id="btn-undock-cam" class="btn btn-sm">Pop Out Window</button>
+            <button id="btn-dock-cam" class="btn btn-sm" title="Dock the live scrcpy camera window inside the Studio preview frame">Dock Camera</button>
+            <button id="btn-undock-cam" class="btn btn-sm" title="Pop the live scrcpy camera out into a floating window">Pop Out Window</button>
           </div>
           <div id="photo-obs-note" class="photo-obs-note hidden">Photos mode is locked while OBS is active &mdash; stop and launch Start Camera (without OBS) to use Photos.</div>
         </div>
@@ -327,8 +333,22 @@
                   <span id="grade-layer-main-tag" class="grade-layer-tag grade-layer-main-tag">PREVIEW</span>
                 </div>
 
-                <!-- Top / 1st layer: Translucent Effects & Color Grade glass tile -->
-                <div id="grade-layer-effects" class="grade-layer-plane grade-layer-effects" data-layer-pick="grade" role="button" tabindex="-1" title="Click to open Pro Color Grade">
+                <!-- Top / 1st layer: Translucent Effects & Color Grade optical glass tile (no avatar; grade tint in overhang, true output through common area) -->
+                <div id="grade-layer-effects" class="grade-layer-plane grade-layer-effects" data-layer-pick="grade" data-grade-active="0" role="button" tabindex="-1" title="Click to open Pro Color Grade">
+                  <svg class="grade-layer-effects-gel" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+                    <defs>
+                      <linearGradient id="grade-gel-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                        <stop id="grade-gel-stop-a" offset="0%" stop-color="#ffffff" stop-opacity="0.16" />
+                        <stop id="grade-gel-stop-b" offset="52%" stop-color="#dce4f2" stop-opacity="0.08" />
+                        <stop id="grade-gel-stop-c" offset="100%" stop-color="#ffffff" stop-opacity="0.13" />
+                      </linearGradient>
+                      <mask id="grade-overhang-mask">
+                        <rect x="0" y="0" width="100" height="100" fill="white" />
+                        <polygon id="grade-overhang-cutout" points="" fill="black" />
+                      </mask>
+                    </defs>
+                    <rect x="0" y="0" width="100" height="100" fill="url(#grade-gel-grad)" mask="url(#grade-overhang-mask)" />
+                  </svg>
                   <span class="grade-layer-effects-sheen" aria-hidden="true"></span>
                   <span class="grade-layer-effects-tint" aria-hidden="true"></span>
                   <span class="grade-layer-tag grade-layer-tag-effects">
@@ -693,6 +713,16 @@
                   <input id="slider-pan-y" class="coral-slider" type="range" min="-1" max="1" step="0.01" value="0" />
                 </div>
                 <div class="field">
+                  <span class="field-label">Quick Framing Shots</span>
+                  <div class="chip-row" id="framing-shots-row">
+                    <button type="button" class="chip" data-shot="wide">Wide 1.0x</button>
+                    <button type="button" class="chip" data-shot="medium">Medium 1.35x</button>
+                    <button type="button" class="chip" data-shot="tight">Tight 1.75x</button>
+                    <button type="button" class="chip" id="btn-shot-custom" data-shot="custom">Custom</button>
+                    <button type="button" class="btn btn-sm" id="btn-shot-save">Save Shot</button>
+                  </div>
+                </div>
+                <div class="field">
                   <span class="field-label">Quick Aspect Crop</span>
                   <div class="chip-row" id="quick-crop-chips">
                     <button type="button" class="chip active" data-qcrop="full">Full</button>
@@ -745,6 +775,8 @@
                 <div class="chip-row" style="margin-bottom: 10px;">
                   <button id="btn-obs-connect" type="button" class="btn btn-primary btn-sm">Connect to OBS</button>
                   <button id="btn-obs-refresh" type="button" class="btn btn-sm">Refresh Sources</button>
+                  <button id="btn-obs-vcam-toggle" type="button" class="btn btn-sm btn-obs-out-pill" title="Start or stop OBS Virtual Camera output" disabled>Virtual Cam</button>
+                  <button id="btn-obs-rec-toggle" type="button" class="btn btn-sm btn-obs-out-pill" title="Start or stop OBS Studio recording" disabled>OBS Rec</button>
                 </div>
                 <div class="field">
                   <span class="field-label">OBS Source to Frame &amp; Grade</span>
@@ -933,6 +965,11 @@
                 <button id="btn-probe-phone" type="button" class="btn btn-primary btn-sm">Probe Phone Lenses</button>
               </div>
               <p id="probe-summary" class="hint">Probe loads exact camera lenses, resolutions, and hardware encoders from your phone.</p>
+              <label class="toggle-row" style="margin-top: 10px;">
+                <input id="chk-remember-per-device" type="checkbox" class="toggle-input" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                <span>Remember lens, resolution &amp; look per phone</span>
+              </label>
             </div>
 
             <div class="glass-card">
@@ -948,12 +985,32 @@
             </div>
           </div>
 
+          <div class="glass-card wireless-adb-card">
+            <div class="card-title-row">
+              <div>
+                <h2 class="card-title font-display" style="margin-bottom: 2px;">Wireless ADB <span class="mono-badge" style="margin-left: 6px;">Phase 1</span></h2>
+                <p id="wifi-adb-status" class="hint">Untether any Android 11+ phone over Wi-Fi via 1-click USB handoff or 6-digit pairing code.</p>
+              </div>
+              <button id="btn-wifi-usb-handoff" type="button" class="btn btn-primary btn-sm">1-Click USB &rarr; Wi-Fi</button>
+            </div>
+            <div class="wifi-adb-row">
+              <input id="input-wifi-addr" type="text" placeholder="IP:port (e.g. 192.168.1.42:5555)" />
+              <input id="input-wifi-code" type="text" inputmode="numeric" maxlength="7" placeholder="6-digit code (pair)" />
+              <button id="btn-wifi-pair" type="button" class="btn btn-sm">Pair</button>
+              <button id="btn-wifi-connect" type="button" class="btn btn-sm">Connect</button>
+            </div>
+          </div>
+
           <div class="glass-card shortcuts-card">
             <div>
-              <h2 class="card-title font-display" style="margin-bottom: 4px;">Windows App Shortcuts</h2>
-              <p id="shortcut-status" class="hint">Add Scrcpy Cam Studio to your Desktop and Windows Start Menu so you can launch or pin it to your Taskbar.</p>
+              <h2 class="card-title font-display" style="margin-bottom: 4px;">Windows App Shortcuts &amp; Updates</h2>
+              <p id="shortcut-status" class="hint">Add Scrcpy Cam Studio to Desktop/Start Menu, or check GitHub Releases for newer builds.</p>
             </div>
-            <button id="btn-install-shortcuts" type="button" class="btn btn-primary btn-sm">Add to Desktop &amp; Start Menu</button>
+            <div class="chip-row">
+              <span id="lbl-app-version" class="mono-badge">v1.1.0</span>
+              <button id="btn-check-updates" type="button" class="btn btn-sm">Check Updates</button>
+              <button id="btn-install-shortcuts" type="button" class="btn btn-primary btn-sm">Add to Desktop &amp; Start Menu</button>
+            </div>
           </div>
 
           <div id="drawer-pro-settings" class="drawer-card">
@@ -995,9 +1052,10 @@
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>
                 <span>Pro Output</span>
               </label>
-              <button id="btn-grade-reset-all" type="button" class="btn btn-sm">Reset All</button>
-              <button id="btn-grade-export-cube" type="button" class="btn btn-sm">Export .cube</button>
-              <button id="btn-grade-close" type="button" class="btn btn-primary btn-sm">Done</button>
+              <button id="btn-grade-hold-raw" type="button" class="btn btn-sm btn-grade-hold-raw" title="Hold to compare the raw ungraded image">Hold: Raw</button>
+              <button id="btn-grade-reset-all" type="button" class="btn btn-sm" title="Reset all color grading sliders, wheels, and look">Reset All</button>
+              <button id="btn-grade-export-cube" type="button" class="btn btn-sm" title="Export your current grade as a 3D .cube LUT file">Export .cube</button>
+              <button id="btn-grade-close" type="button" class="btn btn-primary btn-sm" title="Close the Color Grade panel">Done</button>
             </div>
           </div>
 
@@ -1018,9 +1076,15 @@
             <div class="card-title-row">
               <h2 class="card-title font-display">Looks &amp; 3D LUTs</h2>
               <div class="chip-row">
-                <button id="btn-import-lut" type="button" class="btn btn-sm">Import .cube</button>
+                <button id="btn-save-look" type="button" class="btn btn-sm" title="Save the current color grade as a reusable look">Save Look</button>
+                <button id="btn-import-lut" type="button" class="btn btn-sm" title="Import a custom 3D .cube LUT file">Import .cube</button>
                 <button id="btn-clear-lut" type="button" class="btn btn-sm hidden">Clear LUT</button>
               </div>
+            </div>
+            <div id="save-look-bar" class="input-row save-look-bar hidden">
+              <input id="input-look-name" type="text" maxlength="48" placeholder="Name this look (e.g. Moody Desk)..." />
+              <button id="btn-save-look-confirm" type="button" class="btn btn-primary btn-sm">Save</button>
+              <button id="btn-save-look-cancel" type="button" class="btn btn-sm">Cancel</button>
             </div>
             <div id="grade-lut-chips" class="chip-row grade-lut-chips">
               <button type="button" class="chip active" data-lut="none">Neutral</button>
@@ -1032,6 +1096,7 @@
               <button type="button" class="chip" data-lut="bw-silver">B&amp;W Silver</button>
               <button type="button" id="chip-custom-lut" class="chip hidden" data-lut="custom">Custom LUT</button>
             </div>
+            <div id="grade-saved-looks" class="chip-row grade-saved-looks hidden"></div>
             <div class="field" style="margin-top: 12px; margin-bottom: 0;">
               <div class="field-row-header">
                 <span class="field-label">LUT Intensity</span>
@@ -1247,17 +1312,23 @@
         </div>
 
         <div class="cam-ar-strip" id="cam-app-ar-chips" role="group" aria-label="Photo Aspect Ratio">
-          <button type="button" class="cam-ar-btn active" data-cam-ar="16:10">16:10</button>
-          <button type="button" class="cam-ar-btn" data-cam-ar="16:9">16:9</button>
-          <button type="button" class="cam-ar-btn" data-cam-ar="4:3">4:3</button>
-          <button type="button" class="cam-ar-btn" data-cam-ar="9:16">9:16</button>
-          <button type="button" class="cam-ar-btn" data-cam-ar="sensor">Full</button>
+          <button type="button" class="cam-ar-btn active" data-cam-ar="16:10" title="Crop viewfinder and captures to 16:10 widescreen">16:10</button>
+          <button type="button" class="cam-ar-btn" data-cam-ar="16:9" title="Crop viewfinder and captures to 16:9 video">16:9</button>
+          <button type="button" class="cam-ar-btn" data-cam-ar="4:3" title="Crop viewfinder and captures to classic 4:3">4:3</button>
+          <button type="button" class="cam-ar-btn" data-cam-ar="9:16" title="Crop viewfinder and captures to 9:16 vertical">9:16</button>
+          <button type="button" class="cam-ar-btn" data-cam-ar="sensor" title="Use the camera sensor's full uncropped aspect ratio">Full</button>
         </div>
 
         <div class="cam-tool-group">
-          <button id="cam-grid-btn" type="button" class="cam-tool-btn" title="Toggle 3x3 Rule of Thirds Grid">
+          <button id="cam-grid-btn" type="button" class="cam-tool-btn" title="Toggle a 3x3 rule-of-thirds framing grid">
             <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M180-120q-24 0-42-18t-18-42v-600q0-24 18-42t42-18h600q24 0 42 18t18 42v600q0 24-18 42t-42 18H180Zm0-60h160v-160H180v160Zm220 0h160v-160H400v160Zm220 0h160v-160H620v160ZM180-400h160v-160H180v160Zm220 0h160v-160H400v160Zm220 0h160v-160H620v160ZM180-620h160v-160H180v160Zm220 0h160v-160H400v160Zm220 0h160v-160H620v160Z"/></svg>
             <span>Grid</span>
+          </button>
+          <button id="cam-guide-btn" type="button" class="cam-tool-btn" title="Cycle safe-frame crop guides (Off, 9:16, 4:5, 1:1, 2.39:1)">
+            <span id="cam-guide-label">Guide</span>
+          </button>
+          <button id="cam-zebra-btn" type="button" class="cam-tool-btn" title="Show striped exposure zebras on overexposed highlights (preview only)">
+            <span>Zebras</span>
           </button>
           <button id="cam-mirror-btn" type="button" class="cam-tool-btn" title="Mirror Horizontally">
             <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M623.5-788.68q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68Zm165 0q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68Zm0 165q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68Zm0 165q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68Zm0 165q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68Zm-165 165q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68Zm165 0q-8.5-8.67-8.5-21.5 0-12.82 8.68-21.32 8.67-8.5 21.5-8.5 12.82 0 21.32 8.68 8.5 8.67 8.5 21.5 0 12.82-8.68 21.32-8.67 8.5-21.5 8.5-12.82 0-21.32-8.68ZM180-120q-24.75 0-42.37-17.63Q120-155.25 120-180v-600q0-24.75 17.63-42.38Q155.25-840 180-840h139q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H180v600h139q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H180Zm272 50v-820q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v820q0 12.75-8.68 21.37-8.67 8.63-21.5 8.63-12.82 0-21.32-8.63Q452-57.25 452-70Z"/></svg>
@@ -1267,11 +1338,7 @@
             <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M820-640v-100H720q-12.75 0-21.37-8.68-8.63-8.67-8.63-21.5 0-12.82 8.63-21.32 8.62-8.5 21.37-8.5h100q24 0 42 18t18 42v100q0 12.75-8.68 21.37-8.67 8.63-21.5 8.63-12.82 0-21.32-8.63-8.5-8.62-8.5-21.37Zm-740 0v-100q0-24 18-42t42-18h100q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H140v100q0 12.75-8.68 21.37-8.67 8.63-21.5 8.63-12.82 0-21.32-8.63Q80-627.25 80-640Zm740 480H720q-12.75 0-21.37-8.68-8.63-8.67-8.63-21.5 0-12.82 8.63-21.32 8.62-8.5 21.37-8.5h100v-100q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v100q0 24-18 42t-42 18Zm-680 0q-24 0-42-18t-18-42v-100q0-12.75 8.68-21.38 8.67-8.62 21.5-8.62 12.82 0 21.32 8.62 8.5 8.63 8.5 21.38v100h100q12.75 0 21.38 8.68 8.62 8.67 8.62 21.5 0 12.82-8.62 21.32-8.63 8.5-21.38 8.5H140Zm60-180v-280q0-24.75 17.63-42.38Q235.25-680 260-680h440q24.75 0 42.38 17.62Q760-644.75 760-620v280q0 24.75-17.62 42.37Q724.75-280 700-280H260q-24.75 0-42.37-17.63Q200-315.25 200-340Zm60 0h440v-280H260v280Zm0 0v-280 280Z"/></svg>
             <span id="cam-fit-label">Fill</span>
           </button>
-          <button id="cam-grade-btn" type="button" class="cam-tool-btn" title="Toggle Pro Color Grade / Bypass in Photos mode">
-            <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M480-80q-82 0-155-31.5t-127.5-86Q143-252 111.5-325T80-480q0-83 32.5-156t88-127Q256-817 330-848.5T488-880q80 0 151 27.5t124.5 76q53.5 48.5 85 115T880-518q0 115-70 176.5T640-280h-74q-9 0-12.5 5t-3.5 11q0 12 15 34.5t15 51.5q0 50-27.5 74T480-80Zm-220-360q26 0 43-17t17-43q0-26-17-43t-43-17q-26 0-43 17t-17 43q0 26 17 43t43 17Zm120-160q26 0 43-17t17-43q0-26-17-43t-43-17q-26 0-43 17t-17 43q0 26 17 43t43 17Zm200 0q26 0 43-17t17-43q0-26-17-43t-43-17q-26 0-43 17t-17 43q0 26 17 43t43 17Zm120 160q26 0 43-17t17-43q0-26-17-43t-43-17q-26 0-43 17t-17 43q0 26 17 43t43 17Z"/></svg>
-            <span id="cam-grade-label">Grade</span>
-          </button>
-          <button id="cam-open-grade-btn" type="button" class="cam-tool-btn cam-grade-orb-mini" title="Open Pro Color Grading workspace (tap Color Wheel again to return to Photos)">
+          <button id="cam-open-grade-btn" type="button" class="cam-tool-btn cam-grade-orb-mini" title="Open / close floating Pro Color Grading over Photos">
             <span class="mini-color-wheel" aria-hidden="true"></span>
           </button>
         </div>
@@ -1283,6 +1350,9 @@
         <div id="photo-live-grid" class="viewfinder-grid live-grid hidden">
           <span class="vf-line v1"></span><span class="vf-line v2"></span>
           <span class="vf-line h1"></span><span class="vf-line h2"></span>
+        </div>
+        <div id="photo-safe-guide" class="photo-safe-guide hidden" aria-hidden="true">
+          <div class="safe-guide-frame"><span id="safe-guide-tag" class="safe-guide-tag">9:16</span></div>
         </div>
         <div id="photo-shutter-flash" class="shutter-flash"></div>
         <div id="photo-shutter-countdown" class="shutter-countdown hidden">3</div>
@@ -1313,9 +1383,9 @@
 
         <div class="cam-deck-center">
           <div class="cam-lens-pills" role="group" aria-label="Camera Lens">
-            <button type="button" class="cam-lens-btn active" data-cam-lens="back">Rear</button>
-            <button type="button" class="cam-lens-btn" data-cam-lens="front">Front</button>
-            <button type="button" class="cam-lens-btn" data-cam-lens="external">USB</button>
+            <button type="button" class="cam-lens-btn active" data-cam-lens="back" title="Switch to the phone's rear main camera">Rear</button>
+            <button type="button" class="cam-lens-btn" data-cam-lens="front" title="Switch to the phone's front selfie camera">Front</button>
+            <button type="button" class="cam-lens-btn" data-cam-lens="external" title="Switch to an external USB camera attached to the phone">USB</button>
           </div>
           <button id="cam-shutter-btn" type="button" class="cam-shutter-btn" title="Click Picture (Space)" disabled>
             <span class="cam-shutter-disc"></span>
@@ -1344,22 +1414,46 @@
         </div>
         <div id="cam-gallery-list" class="list-well photo-gallery-list"></div>
       </div>
+
+      <!-- Floating Pro Color Grade Sheet in Photos Mode -->
+      <div id="photo-grade-floating-host" class="photo-grade-floating-host hidden" role="dialog" aria-label="Photo Color Grading"></div>
+
+      <!-- Full-Resolution Camera Roll Lightbox -->
+      <div id="photo-lightbox" class="photo-lightbox hidden" role="dialog" aria-label="Photo Preview">
+        <div class="photo-lightbox-card">
+          <div class="photo-lightbox-head">
+            <div class="photo-lightbox-meta">
+              <strong id="lightbox-name" class="font-display">Photo</strong>
+              <span id="lightbox-sub" class="mono-badge"></span>
+            </div>
+            <div class="chip-row">
+              <button id="btn-lightbox-copy" type="button" class="btn btn-sm">Copy Image</button>
+              <button id="btn-lightbox-open" type="button" class="btn btn-sm">Open File</button>
+              <button id="btn-lightbox-del" type="button" class="btn btn-sm">Delete</button>
+              <button id="btn-lightbox-close" type="button" class="btn btn-primary btn-sm">Close</button>
+            </div>
+          </div>
+          <div class="photo-lightbox-stage">
+            <img id="lightbox-img" alt="Captured photo preview" />
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Bottom CLI & Logs Drawer -->
     <footer id="studio-bottom-bar" class="bottom-bar">
       <div class="bottom-strip">
         <div class="bottom-strip-left">
-          <button id="btn-toggle-cli" type="button" class="btn btn-ghost">
+          <button id="btn-toggle-cli" type="button" class="btn btn-ghost" title="Show or hide the generated scrcpy command and runtime logs">
             <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M140-160q-24 0-42-18t-18-42v-520q0-24 18-42t42-18h680q24 0 42 18t18 42v520q0 24-18 42t-42 18H140Zm0-60h680v-436H140v436Zm221-218-83-83q-9-9-8.5-21t9.5-21q9-9 21-9t21 9l104 104q9 9 9 21t-9 21L321-313q-9 9-21 9t-21-9q-9-9-9-21t9-21l82-83Zm159 150q-13 0-21.5-8.5T490-318q0-13 8.5-21.5T520-348h160q13 0 21.5 8.5T710-318q0 13-8.5 21.5T680-288H520Z"/></svg>
             <span>CLI &amp; Logs</span>
           </button>
           <span class="bottom-tagline hint">Pure OLED Studio · OBS Integration Only · USB Tethering Safe</span>
         </div>
         <div class="bottom-strip-right">
-          <button id="btn-focus-cam" type="button" class="btn btn-ghost">Focus Camera</button>
-          <button id="btn-copy-cli" type="button" class="btn btn-ghost">Copy CLI</button>
-          <button id="btn-export-bat" type="button" class="btn btn-ghost">Export .bat</button>
+          <button id="btn-focus-cam" type="button" class="btn btn-ghost" title="Bring the running scrcpy camera window to the front">Focus Camera</button>
+          <button id="btn-copy-cli" type="button" class="btn btn-ghost" title="Copy the current scrcpy launch command to clipboard">Copy CLI</button>
+          <button id="btn-export-bat" type="button" class="btn btn-ghost" title="Export the current setup as a standalone .bat launcher script">Export .bat</button>
         </div>
       </div>
       <div id="cli-drawer-panel" class="cli-drawer-panel hidden">
@@ -1378,6 +1472,7 @@
     </div>
   </div>
 
-  <script src="./app.js"></script>
+  <div id="studio-tooltip" class="studio-tooltip hidden" role="tooltip" aria-hidden="true"></div>
+  <script defer src="./app.js"></script>
 </body>
 </html>

@@ -435,7 +435,54 @@ impl fmt::Display for PresetItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SavedColorLook {
+    pub id: String,
+    pub name: String,
+    pub grade: ColorGradeSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceProfile {
+    pub camera_facing: String,
+    pub camera_id: String,
+    pub camera_ar: String,
+    pub camera_size: String,
+    pub camera_sizing_mode: SizingMode,
+    pub camera_fps: i32,
+    pub capture_orientation: String,
+    pub color_grade: ColorGradeSettings,
+}
+
+impl Default for DeviceProfile {
+    fn default() -> Self {
+        Self {
+            camera_facing: "back".to_string(),
+            camera_id: String::new(),
+            camera_ar: "16:10".to_string(),
+            camera_size: "1920x1200".to_string(),
+            camera_sizing_mode: SizingMode::Ar,
+            camera_fps: 60,
+            capture_orientation: "0".to_string(),
+            color_grade: ColorGradeSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PhoneHealth {
+    pub battery_pct: Option<i32>,
+    pub temp_c: Option<f32>,
+    pub plugged: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub scrcpy_path: String,
@@ -450,6 +497,32 @@ pub struct AppConfig {
     pub custom_preview_name: String,
     pub custom_preview_bg: String,
     pub use_preview_as_app_icon: bool,
+    pub saved_looks: Vec<SavedColorLook>,
+    #[serde(default = "default_true")]
+    pub remember_per_device: bool,
+    pub device_profiles: std::collections::HashMap<String, DeviceProfile>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            scrcpy_path: String::new(),
+            adb_path: String::new(),
+            ffmpeg_path: String::new(),
+            obs_path: String::new(),
+            record_dir: String::new(),
+            theme_name: String::new(),
+            has_completed_setup: false,
+            last_settings: None,
+            custom_preview_svg_path: String::new(),
+            custom_preview_name: String::new(),
+            custom_preview_bg: String::new(),
+            use_preview_as_app_icon: false,
+            saved_looks: Vec::new(),
+            remember_per_device: true,
+            device_profiles: std::collections::HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

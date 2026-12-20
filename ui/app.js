@@ -1,6 +1,8 @@
 (() => {
   const { invoke } = window.__TAURI__.core;
   const { listen } = window.__TAURI__.event;
+  // Kick off Rust state hydration immediately while HTML/DOM finishes parsing
+  const earlyBootPromise = invoke("bootstrap_state");
 
   const TAB_ORDER = { camera: 0, obs: 1, recordings: 2, settings: 3 };
 
@@ -82,6 +84,24 @@
     custom: 7,
   };
   let proGradeOpen = false;
+  let proGradeFloating = false;
+  let photoGradeCloseAnim = null;
+  let photoGalleryCloseAnim = null;
+  let lightboxCloseAnim = null;
+  let cliDrawerCloseAnim = null;
+  let toastCloseAnim = null;
+  let prevProSwitcherVisible = false;
+  let prevSafeGuideShown = false;
+  let prevSplitShown = false;
+  let activeScrubTarget = null;
+  let gradeHoldRaw = false;
+  let photoGuideMode = "off"; // "off" | "9:16" | "4:5" | "1:1" | "2.39:1"
+  let photoZebrasEnabled = false;
+  let lightboxPhotoItem = null;
+  let savedLooks = [];
+  let framingAnimRaf = 0;
+  let customFramingShot = { zoom: 1.5, panX: 0, panY: 0 };
+  let latestUpdateUrl = "";
   let previewEditorOpen = false;
   let proGradeReturnMode = "video";
   let orbPrimaryLayer = "layers"; // "layers" | "grade"
@@ -132,11 +152,57 @@
     notchSpatial: { k: 520, zeta: 0.92 },
     fastModeMorph: { k: 620, zeta: 0.92 },
     scrimFast: { k: 1500, zeta: 1.0 },
+    stack3dSpatial: { k: 135, zeta: 0.88 },
+    stack3dScrub: { k: 240, zeta: 0.90 },
+    stack3dEffects: { k: 210, zeta: 1.0 },
     defaultSpatial: { k: 380, zeta: 0.80 },
     slowSpatial: { k: 260, zeta: 0.86 },
     defaultEffects: { k: 1200, zeta: 1.0 },
     slowEffects: { k: 520, zeta: 1.0 },
   };
+
+  function animateReveal(el, fromTransform, duration = 340) {
+    if (!el || prefersReducedMotion()) return;
+    el.getAnimations?.().forEach((a) => a.cancel());
+    el.animate(
+      [
+        { opacity: 0, transform: fromTransform },
+        { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+      ],
+      { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+    );
+  }
+
+  function animateHiddenToggle(el, shouldShow, fromTransform = "translate3d(0, -6px, 0) scale(0.985)", duration = 240) {
+    if (!el) return;
+    const wasHidden = el.classList.contains("hidden");
+    el.classList.toggle("hidden", !shouldShow);
+    if (shouldShow && wasHidden) {
+      animateReveal(el, fromTransform, duration);
+    }
+  }
+
+  function animateCardCascade(container) {
+    if (!container || prefersReducedMotion()) return;
+    const cards = Array.from(container.querySelectorAll(".glass-card, .drawer-card"))
+      .filter((el) => !el.classList.contains("hidden") && el.offsetParent !== null)
+      .slice(0, 4);
+    cards.forEach((card, idx) => {
+      card.getAnimations?.().forEach((a) => a.cancel());
+      card.animate(
+        [
+          { opacity: 0.72, transform: "translate3d(0, 9px, 0) scale(0.992)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+        ],
+        {
+          duration: 280,
+          delay: idx * 26,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+          fill: "backwards",
+        }
+      );
+    });
+  }
 
   function stepM3Spring(ax, spec, dt) {
     const c = 2 * spec.zeta * Math.sqrt(spec.k);
@@ -685,12 +751,17 @@
       { passive: false }
     );
 
+    let tabRoRaf = 0;
     const tabRo = new ResizeObserver(() => {
-      if (!tabSpring.gliding) snapLiquidTabTo(activeTab, true);
-      if (!notchSpring.gliding) {
-        const curMode = $("mode-notch")?.dataset.mode === "photo" ? "photo" : "video";
-        snapNotchSlider(curMode, true);
-      }
+      if (tabRoRaf) return;
+      tabRoRaf = requestAnimationFrame(() => {
+        tabRoRaf = 0;
+        if (!tabSpring.gliding) snapLiquidTabTo(activeTab, true);
+        if (!notchSpring.gliding) {
+          const curMode = $("mode-notch")?.dataset.mode === "photo" ? "photo" : "video";
+          snapNotchSlider(curMode, true);
+        }
+      });
     });
     tabRo.observe(group);
     const notchEl = $("mode-notch");
@@ -713,13 +784,18 @@
       snapNotchSlider("video", false);
       return;
     }
+    if (prevMode === "photo" && nextMode === "video" && proGradeFloating) {
+      setProGradeOpen(false, null, true);
+    } else if (prevMode === "video" && nextMode === "photo" && proGradeOpen && !proGradeFloating) {
+      setProGradeOpen(false, null, true);
+    }
     S.camera_mode = nextMode;
     syncSettingsUi();
     // Persist settings & sync backend asynchronously so disk I/O never stalls the GPU morph
     invoke("update_settings", { settings: S, saveDisk: true })
       .then((ack) => {
         if (!ack) return;
-        $("restart-banner").classList.toggle("hidden", !ack.has_pending_heavy_changes);
+        animateHiddenToggle($("restart-banner"), Boolean(ack.has_pending_heavy_changes), "translate3d(0, -6px, 0) scale(0.985)", 260);
         renderCommandAndLogs(ack.command_preview, ack.output_preview);
       })
       .catch(() => {});
@@ -1514,6 +1590,7 @@
       uniform sampler3D u_customLut;
       uniform int u_hasCustomLut;
       uniform int u_bypass;
+      uniform int u_zebras;
       uniform int u_splitEnabled;
       uniform float u_splitX;
       uniform int u_lutPreset;
@@ -1633,7 +1710,14 @@
           c = mix(baseC, lutC, intensity);
         }
 
-        fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+        vec3 outRgb = clamp(c, 0.0, 1.0);
+        if (u_zebras == 1) {
+          float yl = dot(outRgb, vec3(0.2126, 0.7152, 0.0722));
+          if (yl > 0.94 && mod(gl_FragCoord.x + gl_FragCoord.y, 12.0) < 5.0) {
+            outRgb = mix(outRgb, vec3(1.0, 0.35, 0.22), 0.78);
+          }
+        }
+        fragColor = vec4(outRgb, 1.0);
       }
     `;
 
@@ -1705,6 +1789,7 @@
       customLut: loc("u_customLut"),
       hasCustomLut: loc("u_hasCustomLut"),
       bypass: loc("u_bypass"),
+      zebras: loc("u_zebras"),
       splitEnabled: loc("u_splitEnabled"),
       splitX: loc("u_splitX"),
       lutPreset: loc("u_lutPreset"),
@@ -1754,6 +1839,7 @@
         gl.useProgram(prog);
         gl.uniform1i(u.hasCustomLut, hasCustomLut ? 1 : 0);
         gl.uniform1i(u.bypass, opts.forceRaw || !g.pro_mode_enabled || g.bypass ? 1 : 0);
+        gl.uniform1i(u.zebras, opts.zebras ? 1 : 0);
         gl.uniform1i(u.splitEnabled, opts.splitEnabled && g.pro_mode_enabled && !g.bypass ? 1 : 0);
         gl.uniform1f(u.splitX, Math.max(0.05, Math.min(0.95, opts.splitX ?? 0.5)));
         const presetIdx = LUT_PRESET_INDEX[(g.lut_preset || "none").toLowerCase()] || 0;
@@ -1886,6 +1972,7 @@
     if (glCanvas) {
       glCanvas.width = 1;
       glCanvas.height = 1;
+      glCanvas.style.clipPath = "";
       glCanvas.classList.add("hidden");
     }
   }
@@ -1900,6 +1987,7 @@
     if (!useGl) {
       disposePreviewGradeRenderer();
       vecWrap.classList.remove("grade-hidden-vec");
+      sync3dOpticalClipAndMask();
       return;
     }
     if (previewGradeRenderer?.isDisposed?.()) {
@@ -1912,14 +2000,18 @@
       }
     }
     if (!previewGradeRenderer) {
+      glCanvas.style.clipPath = "";
       glCanvas.classList.add("hidden");
       vecWrap.classList.remove("grade-hidden-vec");
+      sync3dOpticalClipAndMask();
       return;
     }
     const img = ensurePreviewGradeVectorImg();
     if (!img) {
+      glCanvas.style.clipPath = "";
       glCanvas.classList.add("hidden");
       vecWrap.classList.remove("grade-hidden-vec");
+      sync3dOpticalClipAndMask();
       return;
     }
 
@@ -1968,17 +2060,53 @@
     }
     sctx.restore();
 
+    const in3dOptical = Boolean(is3dPhysicallyFanned() && S?.camera_mode !== "photo");
     previewGradeRenderer.uploadFrame(gradeSourceOffscreen);
     previewGradeRenderer.render(g, {
-      splitEnabled: gradeSplitEnabled && proGradeOpen,
+      forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+      zebras: Boolean(photoZebrasEnabled && S?.camera_mode === "photo"),
+      splitEnabled: gradeSplitEnabled && proGradeOpen && !proGradeFloating && !in3dOptical,
       splitX: gradeSplitPos,
     });
-    glCanvas.classList.remove("hidden");
-    vecWrap.classList.add("grade-hidden-vec");
+    if (in3dOptical) {
+      vecWrap.classList.remove("grade-hidden-vec");
+      if (isGradeActive(g)) {
+        glCanvas.classList.remove("hidden");
+      } else {
+        glCanvas.style.clipPath = "";
+        glCanvas.classList.add("hidden");
+      }
+      sync3dOpticalClipAndMask();
+    } else {
+      glCanvas.style.clipPath = "";
+      glCanvas.classList.remove("hidden");
+      vecWrap.classList.add("grade-hidden-vec");
+      sync3dOpticalClipAndMask();
+    }
     if (proGradeOpen) {
       drawGradeHistogram(glCanvas);
     }
   }
+
+  // Frame-locked non-linear spring state for the 3D optical layer stack
+  const stack3dSpring = {
+    ty: { cur: 0, vel: 0, tgt: 0 },
+    rx: { cur: 0, vel: 0, tgt: 0 },
+    ry: { cur: 0, vel: 0, tgt: 0 },
+    rz: { cur: 0, vel: 0, tgt: 0 },
+    scale: { cur: 1, vel: 0, tgt: 1 },
+    zTop: { cur: 0, vel: 0, tgt: 0 },
+    zMid: { cur: 0, vel: 0, tgt: 0 },
+    zBot: { cur: 0, vel: 0, tgt: 0 },
+    fxOp: { cur: 0, vel: 0, tgt: 0 },
+    backOp: { cur: 0, vel: 0, tgt: 0 },
+    rafId: 0,
+    lastMs: 0,
+    scrubbing: false,
+    active: false,
+    targetVisible: false,
+    tiltActive: false,
+  };
 
   function is3dLayerVisible() {
     return Boolean(
@@ -1990,18 +2118,252 @@
     );
   }
 
+  function is3dPhysicallyFanned() {
+    return Boolean(
+      stack3dSpring.active ||
+      Math.abs(stack3dSpring.zTop.cur - stack3dSpring.zMid.cur) > 0.35 ||
+      stack3dSpring.fxOp.cur > 0.01
+    );
+  }
+
+  function sampleRoundedRectPoints(hw, hh, rad) {
+    const r = Math.max(0, Math.min(rad, hw * 0.45, hh * 0.45));
+    const corners = [
+      { cx: hw - r, cy: -hh + r, a0: -Math.PI * 0.5, a1: 0 },
+      { cx: hw - r, cy: hh - r, a0: 0, a1: Math.PI * 0.5 },
+      { cx: -hw + r, cy: hh - r, a0: Math.PI * 0.5, a1: Math.PI },
+      { cx: -hw + r, cy: -hh + r, a0: Math.PI, a1: Math.PI * 1.5 },
+    ];
+    const pts = [];
+    for (const c of corners) {
+      for (let i = 0; i < 4; i++) {
+        const ang = c.a0 + ((c.a1 - c.a0) * i) / 3;
+        pts.push([c.cx + Math.cos(ang) * r, c.cy + Math.sin(ang) * r]);
+      }
+    }
+    return pts;
+  }
+
+  function compute3dOpticalMasks() {
+    const stack = $("grade-3d-stack");
+    const tile = $("preview-tile");
+    if (!stack || !tile) return { gradeClip: "", overhangPoints: "" };
+    const W = stack.offsetWidth;
+    const H = stack.offsetHeight;
+    const Win = tile.clientWidth;
+    const Hin = tile.clientHeight;
+    const zTop = stack3dSpring.zTop.cur;
+    const zMid = stack3dSpring.zMid.cur;
+    if (W < 10 || H < 10 || Win < 10 || Hin < 10 || Math.abs(zTop - zMid) < 0.05) {
+      return { gradeClip: "", overhangPoints: "" };
+    }
+    if (typeof DOMMatrix === "undefined" || typeof DOMPoint === "undefined") {
+      return { gradeClip: "", overhangPoints: "" };
+    }
+
+    const mStack = new DOMMatrix()
+      .translate(0, stack3dSpring.ty.cur, 0)
+      .rotateAxisAngle(1, 0, 0, stack3dSpring.rx.cur)
+      .rotateAxisAngle(0, 1, 0, stack3dSpring.ry.cur)
+      .rotateAxisAngle(0, 0, 1, stack3dSpring.rz.cur)
+      .scale(stack3dSpring.scale.cur, stack3dSpring.scale.cur, 1);
+    const cam = mStack.inverse().transformPoint(new DOMPoint(0, 0, 1120, 1));
+    if (Math.abs(zTop - cam.z) < 1 || Math.abs(zMid - cam.z) < 1) {
+      return { gradeClip: "", overhangPoints: "" };
+    }
+
+    // Project top glass tile perimeter onto preview plane (common area receives true graded output)
+    const t = (zMid - cam.z) / (zTop - cam.z);
+    const fxPts = sampleRoundedRectPoints(W * 0.5 - 1, H * 0.5 - 1, 11);
+    const clipCoords = fxPts.map(([ex, ey]) => {
+      const px = cam.x + t * (ex - cam.x);
+      const py = cam.y + t * (ey - cam.y);
+      const u = (px / Win + 0.5) * 100;
+      const v = (py / Hin + 0.5) * 100;
+      return `${u.toFixed(2)}% ${v.toFixed(2)}%`;
+    });
+
+    // Project preview tile perimeter onto top glass plane (SVG mask punches out common area so gel shows strictly in overhang)
+    const tInv = (zTop - cam.z) / (zMid - cam.z);
+    const mainPts = sampleRoundedRectPoints(W * 0.5, H * 0.5, 8);
+    const maskCoords = mainPts.map(([mx, my]) => {
+      const qx = cam.x + tInv * (mx - cam.x);
+      const qy = cam.y + tInv * (my - cam.y);
+      const u = (qx / W + 0.5) * 100;
+      const v = (qy / H + 0.5) * 100;
+      return `${u.toFixed(2)},${v.toFixed(2)}`;
+    });
+
+    return {
+      gradeClip: `polygon(${clipCoords.join(", ")})`,
+      overhangPoints: maskCoords.join(" "),
+    };
+  }
+
+  function sync3dOpticalClipAndMask() {
+    const glCanvas = $("preview-grade-canvas");
+    const cutout = $("grade-overhang-cutout");
+    const in3dOptical = Boolean(is3dPhysicallyFanned() && S?.camera_mode !== "photo");
+    if (!in3dOptical) {
+      if (glCanvas && glCanvas.style.clipPath) glCanvas.style.clipPath = "";
+      if (cutout && cutout.getAttribute("points")) cutout.setAttribute("points", "");
+      return;
+    }
+    const { gradeClip, overhangPoints } = compute3dOpticalMasks();
+    const g = S ? ensureGradeObj() : DEFAULT_COLOR_GRADE;
+    if (glCanvas) {
+      if (isGradeActive(g) && gradeClip) {
+        glCanvas.style.clipPath = gradeClip;
+      } else {
+        glCanvas.style.clipPath = "";
+      }
+    }
+    if (cutout) {
+      cutout.setAttribute("points", overhangPoints);
+    }
+  }
+
+  function apply3dStackDom() {
+    const stack = $("grade-3d-stack");
+    const fxLayer = $("grade-layer-effects");
+    const mainLayer = $("grade-layer-main");
+    const backLayer = $("grade-layer-backdrop");
+    if (!stack) return;
+    if (!stack3dSpring.active) {
+      stack.style.transform = "";
+      if (fxLayer) {
+        fxLayer.style.transform = "";
+        fxLayer.style.opacity = "0";
+      }
+      if (mainLayer) mainLayer.style.transform = "";
+      if (backLayer) {
+        backLayer.style.transform = "";
+        backLayer.style.opacity = "0";
+      }
+      sync3dOpticalClipAndMask();
+      return;
+    }
+    stack.style.transform = `translate3d(0, ${stack3dSpring.ty.cur.toFixed(2)}px, 0) rotateX(${stack3dSpring.rx.cur.toFixed(2)}deg) rotateY(${stack3dSpring.ry.cur.toFixed(2)}deg) rotateZ(${stack3dSpring.rz.cur.toFixed(2)}deg) scale(${stack3dSpring.scale.cur.toFixed(4)})`;
+    if (fxLayer) {
+      fxLayer.style.transform = `translate3d(0, 0, ${stack3dSpring.zTop.cur.toFixed(2)}px)`;
+      fxLayer.style.opacity = Math.max(0, Math.min(1, stack3dSpring.fxOp.cur)).toFixed(3);
+    }
+    if (mainLayer) {
+      mainLayer.style.transform = `translate3d(0, 0, ${stack3dSpring.zMid.cur.toFixed(2)}px)`;
+    }
+    if (backLayer) {
+      backLayer.style.transform = `translate3d(0, 0, ${stack3dSpring.zBot.cur.toFixed(2)}px)`;
+      backLayer.style.opacity = Math.max(0, Math.min(1, stack3dSpring.backOp.cur)).toFixed(3);
+    }
+    sync3dOpticalClipAndMask();
+  }
+
+  function snapStack3dToTargets() {
+    const keys = ["ty", "rx", "ry", "rz", "scale", "zTop", "zMid", "zBot", "fxOp", "backOp"];
+    for (const k of keys) {
+      stack3dSpring[k].cur = stack3dSpring[k].tgt;
+      stack3dSpring[k].vel = 0;
+    }
+    stack3dSpring.active = stack3dSpring.targetVisible;
+    apply3dStackDom();
+  }
+
+  function tick3dStackSpring(now) {
+    const dt = Math.max(0.001, Math.min(0.025, (now - stack3dSpring.lastMs) / 1000));
+    stack3dSpring.lastMs = now;
+    const spatialSpec = stack3dSpring.scrubbing ? M3_SPRINGS.stack3dScrub : M3_SPRINGS.stack3dSpatial;
+    const spatialKeys = ["ty", "rx", "ry", "rz", "scale", "zTop", "zMid", "zBot"];
+    for (const k of spatialKeys) stepM3Spring(stack3dSpring[k], spatialSpec, dt);
+    stepM3Spring(stack3dSpring.fxOp, M3_SPRINGS.stack3dEffects, dt);
+    stepM3Spring(stack3dSpring.backOp, M3_SPRINGS.stack3dEffects, dt);
+
+    stack3dSpring.active = true;
+    apply3dStackDom();
+
+    let settled = true;
+    for (const k of spatialKeys) {
+      const ax = stack3dSpring[k];
+      const posTol = k === "scale" ? 0.002 : 0.08;
+      const velTol = k === "scale" ? 0.02 : 0.45;
+      if (Math.abs(ax.cur - ax.tgt) > posTol || Math.abs(ax.vel) > velTol) {
+        settled = false;
+        break;
+      }
+    }
+    if (settled) {
+      for (const k of ["fxOp", "backOp"]) {
+        const ax = stack3dSpring[k];
+        if (Math.abs(ax.cur - ax.tgt) > 0.006 || Math.abs(ax.vel) > 0.04) {
+          settled = false;
+          break;
+        }
+      }
+    }
+
+    if (settled) {
+      stack3dSpring.rafId = 0;
+      const wasActive = stack3dSpring.active;
+      snapStack3dToTargets();
+      if (wasActive && !stack3dSpring.targetVisible) {
+        renderPreviewDom();
+      }
+    } else {
+      stack3dSpring.rafId = requestAnimationFrame(tick3dStackSpring);
+    }
+  }
+
+  function kick3dStackSpring() {
+    if (prefersReducedMotion()) {
+      if (stack3dSpring.rafId) {
+        cancelAnimationFrame(stack3dSpring.rafId);
+        stack3dSpring.rafId = 0;
+      }
+      snapStack3dToTargets();
+      return;
+    }
+    stack3dSpring.active = true;
+    if (!stack3dSpring.rafId) {
+      stack3dSpring.lastMs = performance.now();
+      stack3dSpring.rafId = requestAnimationFrame(tick3dStackSpring);
+    }
+  }
+
+  function setStack3dBaseTargets(isCamActive) {
+    if (!stack3dSpring.targetVisible) {
+      stack3dSpring.ty.tgt = 0;
+      stack3dSpring.rx.tgt = 0;
+      stack3dSpring.ry.tgt = 0;
+      stack3dSpring.rz.tgt = 0;
+      stack3dSpring.scale.tgt = 1;
+      stack3dSpring.zTop.tgt = 0;
+      stack3dSpring.zMid.tgt = 0;
+      stack3dSpring.zBot.tgt = 0;
+      stack3dSpring.fxOp.tgt = 0;
+      stack3dSpring.backOp.tgt = 0;
+    } else if (!stack3dSpring.tiltActive) {
+      stack3dSpring.ty.tgt = -4;
+      stack3dSpring.rx.tgt = 48;
+      stack3dSpring.ry.tgt = 0;
+      stack3dSpring.rz.tgt = 30;
+      stack3dSpring.scale.tgt = isCamActive ? 0.60 : 0.65;
+      stack3dSpring.zTop.tgt = isCamActive ? 46 : 38;
+      stack3dSpring.zMid.tgt = isCamActive ? 0 : -18;
+      stack3dSpring.zBot.tgt = -46;
+      stack3dSpring.fxOp.tgt = 1;
+      stack3dSpring.backOp.tgt = isCamActive ? 1 : 0;
+    }
+  }
+
   function reset3dMouseTiltVars() {
     const stack = $("grade-3d-stack");
     if (!stack) return;
-    stack.classList.remove("is-3d-scrubbing");
-    stack.style.removeProperty("--stack-ty");
-    stack.style.removeProperty("--stack-rx");
-    stack.style.removeProperty("--stack-ry");
-    stack.style.removeProperty("--stack-rz");
-    stack.style.removeProperty("--stack-scale");
-    stack.style.removeProperty("--stack-z-top");
-    stack.style.removeProperty("--stack-z-mid");
-    stack.style.removeProperty("--stack-z-bot");
+    stack3dSpring.scrubbing = false;
+    stack3dSpring.tiltActive = false;
+    const isCamActive = Boolean(boot?.is_running || stack.classList.contains("cam-active"));
+    setStack3dBaseTargets(isCamActive);
+    if (stack3dSpring.targetVisible || stack3dSpring.active) {
+      kick3dStackSpring();
+    }
   }
 
   // Unified mouse-reactive isometric 3D tilt (normal for hover/3D-stack/preview, intense for hold)
@@ -2034,15 +2396,20 @@
       ? -Math.round(74 + dist * 12)
       : -Math.round(46 + dist * 5);
 
-    stack.classList.add("is-3d-scrubbing");
-    stack.style.setProperty("--stack-ty", `${ty.toFixed(1)}px`);
-    stack.style.setProperty("--stack-rx", `${rx.toFixed(1)}deg`);
-    stack.style.setProperty("--stack-ry", `${ry.toFixed(1)}deg`);
-    stack.style.setProperty("--stack-rz", `${rz.toFixed(1)}deg`);
-    stack.style.setProperty("--stack-scale", scale.toFixed(3));
-    stack.style.setProperty("--stack-z-top", `${zTop}px`);
-    stack.style.setProperty("--stack-z-mid", `${zMid}px`);
-    stack.style.setProperty("--stack-z-bot", `${zBot}px`);
+    stack3dSpring.scrubbing = true;
+    stack3dSpring.tiltActive = true;
+    stack3dSpring.targetVisible = true;
+    stack3dSpring.ty.tgt = ty;
+    stack3dSpring.rx.tgt = rx;
+    stack3dSpring.ry.tgt = ry;
+    stack3dSpring.rz.tgt = rz;
+    stack3dSpring.scale.tgt = scale;
+    stack3dSpring.zTop.tgt = zTop;
+    stack3dSpring.zMid.tgt = zMid;
+    stack3dSpring.zBot.tgt = zBot;
+    stack3dSpring.fxOp.tgt = 1;
+    stack3dSpring.backOp.tgt = isCamActive ? 1 : 0;
+    kick3dStackSpring();
   }
 
   function apply3dMouseFromClient(clientX, clientY, intense = false) {
@@ -2095,6 +2462,8 @@
       }
     }
     const showProSwitcher = Boolean(proGradeOpen && layerPickerPinned && !orbHolding);
+    const switcherSwapped = showProSwitcher !== prevProSwitcherVisible;
+    prevProSwitcherVisible = showProSwitcher;
     if (tb) {
       tb.classList.toggle("hidden", !proGradeOpen || showProSwitcher);
     }
@@ -2123,6 +2492,12 @@
               (layerPickerPinned || ((orbHovered || stackHovered) && !orbIgnoreHoverUntilLeave))))
       );
       tray.classList.toggle("open", showTray);
+      if (proGradeOpen && switcherSwapped) {
+        const revealedBar = showProSwitcher ? tray : tb;
+        if (revealedBar && !revealedBar.classList.contains("hidden")) {
+          animateReveal(revealedBar, "translate3d(-6px, 0, 0) scale(0.96)", 220);
+        }
+      }
     }
   }
 
@@ -2146,15 +2521,24 @@
         layerPickerPinned ||
         ((orbHovered || stackHovered) && !orbIgnoreHoverUntilLeave));
 
+    const was3d =
+      stack.classList.contains("is-3d-deep") || stack.classList.contains("is-3d-fanned");
     stack.classList.toggle("is-3d-deep", isDeep);
     stack.classList.toggle("is-3d-fanned", isFanned);
-    if (!isDeep && !isFanned) {
-      reset3dMouseTiltVars();
-    } else if (isFanned && !stack.classList.contains("is-3d-scrubbing")) {
-      reset3dMouseTiltVars();
+
+    stack3dSpring.targetVisible = isDeep || isFanned;
+    if (!stack3dSpring.targetVisible) {
+      stack3dSpring.scrubbing = false;
+      stack3dSpring.tiltActive = false;
+    } else if (isFanned && !orbHolding && !stack3dSpring.tiltActive) {
+      stack3dSpring.scrubbing = false;
+    }
+    setStack3dBaseTargets(isCamActive);
+    if (stack3dSpring.targetVisible || was3d || stack3dSpring.active) {
+      kick3dStackSpring();
     }
     syncOrbModeUi();
-    if (isDeep || isFanned) {
+    if (isDeep || isFanned || was3d) {
       renderPreviewDom();
     }
   }
@@ -2379,6 +2763,30 @@
     stage.style.setProperty("--grade-swatch-c", cssC);
     stage.style.setProperty("--grade-glow", glow);
 
+    const active = isGradeActive(g);
+    const fxTile = $("grade-layer-effects");
+    if (fxTile) fxTile.dataset.gradeActive = active ? "1" : "0";
+    const stopA = $("grade-gel-stop-a");
+    const stopB = $("grade-gel-stop-b");
+    const stopC = $("grade-gel-stop-c");
+    if (stopA && stopB && stopC) {
+      if (active) {
+        stopA.setAttribute("stop-color", toCss(sA, 1));
+        stopA.setAttribute("stop-opacity", "0.34");
+        stopB.setAttribute("stop-color", toCss(sB, 1));
+        stopB.setAttribute("stop-opacity", "0.22");
+        stopC.setAttribute("stop-color", toCss(sC, 1));
+        stopC.setAttribute("stop-opacity", "0.30");
+      } else {
+        stopA.setAttribute("stop-color", "#ffffff");
+        stopA.setAttribute("stop-opacity", "0.18");
+        stopB.setAttribute("stop-color", "#dce4f2");
+        stopB.setAttribute("stop-opacity", "0.09");
+        stopC.setAttribute("stop-color", "#ffffff");
+        stopC.setAttribute("stop-opacity", "0.14");
+      }
+    }
+
     const miniOrb = $("cam-open-grade-btn");
     if (miniOrb) {
       miniOrb.style.setProperty("--grade-swatch-a", toCss(sA, 1));
@@ -2402,7 +2810,7 @@
     const next = Boolean(open);
     if (previewEditorOpen === next) return;
     if (next && proGradeOpen) {
-      setProGradeOpen(false);
+      setProGradeOpen(false, null, true);
     }
     previewEditorOpen = next;
     layerPickerPinned = false;
@@ -2416,12 +2824,16 @@
       TAB_KEYS.forEach((k) => $(`panel-${k}`)?.classList.add("hidden"));
       $("panel-pro-grade")?.classList.add("hidden");
       previewPanel?.classList.remove("hidden");
+      animateReveal(previewPanel, "translate3d(20px, 0, 0) scale(0.988)", 360);
+      animateCardCascade(previewPanel);
       $("right-col").scrollTop = 0;
       syncPreviewEditorUi();
     } else {
       previewPanel?.classList.add("hidden");
       if (!proGradeOpen) {
-        $(`panel-${activeTab}`)?.classList.remove("hidden");
+        const basePanel = $(`panel-${activeTab}`);
+        basePanel?.classList.remove("hidden");
+        animateReveal(basePanel, "translate3d(-14px, 0, 0) scale(0.992)", 320);
       }
     }
     update3dStackVisuals();
@@ -2431,37 +2843,235 @@
     });
   }
 
-  function setProGradeOpen(open, returnMode = null) {
+  function endGradeScrubSolo() {
+    if (activeScrubTarget) {
+      activeScrubTarget.classList.remove("scrub-active");
+      activeScrubTarget = null;
+    }
+    document.querySelectorAll(".scrub-active").forEach((el) => el.classList.remove("scrub-active"));
+    document.querySelectorAll(".scrub-active-card").forEach((el) => el.classList.remove("scrub-active-card"));
+    $("photo-grade-floating-host")?.classList.remove("is-scrubbing");
+    $("panel-pro-grade")?.classList.remove("is-scrubbing");
+    $("photo-app-shell")?.classList.remove("grade-scrubbing");
+  }
+
+  let hideTooltipFn = () => {};
+
+  function initStudioTooltips() {
+    const tipEl = $("studio-tooltip");
+    if (!tipEl) return;
+    let activeTarget = null;
+    let showTimer = null;
+    let hideTimer = null;
+    let lastHideMs = 0;
+
+    const extractTipText = (el) => {
+      if (!el) return "";
+      if (el.hasAttribute("title")) {
+        const raw = (el.getAttribute("title") || "").trim();
+        if (raw) el.dataset.tip = raw;
+        el.removeAttribute("title");
+      }
+      return (el.dataset.tip || "").trim();
+    };
+
+    const positionTip = (target, text) => {
+      tipEl.textContent = text;
+      tipEl.classList.remove("hidden", "visible", "placement-top", "placement-bottom");
+      const tr = target.getBoundingClientRect();
+      const tipRect = tipEl.getBoundingClientRect();
+      const pad = 10;
+      const gap = 9;
+      const fitsBelow = tr.bottom + gap + tipRect.height <= window.innerHeight - pad;
+      const placeTop = !fitsBelow && tr.top - gap - tipRect.height >= pad;
+      const top = placeTop
+        ? Math.max(pad, tr.top - tipRect.height - gap)
+        : Math.min(window.innerHeight - tipRect.height - pad, tr.bottom + gap);
+      const rawLeft = tr.left + tr.width * 0.5 - tipRect.width * 0.5;
+      const left = Math.max(pad, Math.min(window.innerWidth - tipRect.width - pad, rawLeft));
+      const arrowX = Math.max(12, Math.min(tipRect.width - 12, tr.left + tr.width * 0.5 - left));
+      tipEl.style.left = `${Math.round(left)}px`;
+      tipEl.style.top = `${Math.round(top)}px`;
+      tipEl.style.setProperty("--tip-arrow-x", `${Math.round(arrowX)}px`);
+      tipEl.classList.add(placeTop ? "placement-top" : "placement-bottom");
+      requestAnimationFrame(() => {
+        if (activeTarget === target) {
+          tipEl.classList.add("visible");
+        }
+      });
+    };
+
+    const hideStudioTooltip = (immediate = false) => {
+      clearTimeout(showTimer);
+      showTimer = null;
+      clearTimeout(hideTimer);
+      hideTimer = null;
+      if (activeTarget) lastHideMs = performance.now();
+      activeTarget = null;
+      tipEl.classList.remove("visible");
+      if (immediate || prefersReducedMotion()) {
+        tipEl.classList.add("hidden");
+      } else {
+        hideTimer = setTimeout(() => {
+          if (!activeTarget) tipEl.classList.add("hidden");
+        }, 180);
+      }
+    };
+    hideTooltipFn = hideStudioTooltip;
+
+    document.addEventListener("pointerover", (e) => {
+      if ($("photo-app-shell")?.classList.contains("grade-scrubbing")) {
+        hideStudioTooltip(true);
+        return;
+      }
+      const target = e.target?.closest?.("[data-tip], [title]");
+      if (!target) return;
+      if (target === activeTarget) return;
+      const text = extractTipText(target);
+      if (!text) return;
+      clearTimeout(showTimer);
+      clearTimeout(hideTimer);
+      activeTarget = target;
+      const delay = performance.now() - lastHideMs < 350 ? 70 : 260;
+      showTimer = setTimeout(() => {
+        if (activeTarget === target && !$("photo-app-shell")?.classList.contains("grade-scrubbing")) {
+          positionTip(target, text);
+        }
+      }, delay);
+    });
+
+    document.addEventListener("pointerout", (e) => {
+      if (!activeTarget) return;
+      if (!e.relatedTarget || !activeTarget.contains(e.relatedTarget)) {
+        hideStudioTooltip(false);
+      }
+    });
+
+    document.addEventListener("pointerdown", () => hideStudioTooltip(true), true);
+    document.addEventListener("wheel", () => hideStudioTooltip(true), { passive: true });
+    window.addEventListener("blur", () => hideStudioTooltip(true));
+  }
+
+  function beginGradeScrubSolo(targetEl) {
+    if (!proGradeFloating || !proGradeOpen || !targetEl) return;
+    hideTooltipFn(true);
+    endGradeScrubSolo();
+    activeScrubTarget = targetEl;
+    targetEl.classList.add("scrub-active");
+    targetEl.closest(".glass-card")?.classList.add("scrub-active-card");
+    $("photo-grade-floating-host")?.classList.add("is-scrubbing");
+    $("panel-pro-grade")?.classList.add("is-scrubbing");
+    $("photo-app-shell")?.classList.add("grade-scrubbing");
+  }
+
+  window.addEventListener("pointerup", endGradeScrubSolo);
+  window.addEventListener("pointercancel", endGradeScrubSolo);
+  window.addEventListener("blur", endGradeScrubSolo);
+
+  function setProGradeOpen(open, returnMode = null, immediate = false) {
     const next = Boolean(open);
+    const wantFloating = next && (returnMode === "photo" || S?.camera_mode === "photo");
     if (next && returnMode) {
       proGradeReturnMode = returnMode;
     }
-    if (proGradeOpen === next) return;
+    if (proGradeOpen === next && (!next || proGradeFloating === wantFloating)) return;
     if (next && previewEditorOpen) {
       previewEditorOpen = false;
       $("panel-preview-editor")?.classList.add("hidden");
     }
-    proGradeOpen = next;
-    if (proGradeOpen) {
-      orbPrimaryLayer = "grade";
-      layerPickerPinned = false;
+
+    if (photoGradeCloseAnim) {
+      photoGradeCloseAnim.cancel();
+      photoGradeCloseAnim = null;
     }
 
     const mainEl = $("studio-main");
+    const rightCol = $("right-col");
     const proPanel = $("panel-pro-grade");
+    const photoHost = $("photo-grade-floating-host");
+    const photoShell = $("photo-app-shell");
+    const miniOrb = $("cam-open-grade-btn");
 
-    if (proGradeOpen && S?.camera_mode === "photo") {
-      // Switch out of fullscreen Photos shell into Pro Grade host cleanly
-      S.camera_mode = "video";
-      commitSettings(false);
-    }
+    const restorePanelToRightCol = () => {
+      if (!proPanel || !rightCol || proPanel.parentElement === rightCol) return;
+      const previewPanel = $("panel-preview-editor");
+      if (previewPanel && previewPanel.parentElement === rightCol) {
+        rightCol.insertBefore(proPanel, previewPanel);
+      } else {
+        rightCol.appendChild(proPanel);
+      }
+    };
 
-    mainEl?.classList.toggle("pro-grade-open", proGradeOpen);
+    const finalizeFloatingClose = () => {
+      photoGradeCloseAnim = null;
+      photoHost?.classList.add("hidden");
+      photoShell?.classList.remove("photo-grade-open");
+      miniOrb?.classList.remove("active");
+      proPanel?.classList.remove("floating-photo-grade");
+      proPanel?.classList.add("hidden");
+      restorePanelToRightCol();
+    };
 
-    if (proGradeOpen) {
+    if (next && wantFloating) {
+      proGradeOpen = true;
+      proGradeFloating = true;
+      proGradeReturnMode = "photo";
+      orbPrimaryLayer = "grade";
+      layerPickerPinned = false;
+      grade3dInspect = false;
+      grade3dIntroActive = false;
+      orbHolding = false;
+      clearTimeout(grade3dFanTimer);
+
+      setPhotoGalleryOpen(false, true);
+      mainEl?.classList.remove("pro-grade-open");
+      if (photoHost && proPanel) {
+        if (proPanel.parentElement !== photoHost) {
+          photoHost.appendChild(proPanel);
+        }
+        proPanel.classList.add("floating-photo-grade");
+        proPanel.classList.remove("hidden");
+        photoHost.classList.remove("hidden");
+        photoHost.scrollTop = 0;
+        if (!prefersReducedMotion()) {
+          photoHost.getAnimations?.().forEach((a) => a.cancel());
+          photoHost.animate(
+            [
+              { opacity: 0, transform: "translate3d(0, -16px, 0) scale(0.92)" },
+              { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+            ],
+            { duration: 420, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+          );
+        }
+      }
+      photoShell?.classList.add("photo-grade-open");
+      miniOrb?.classList.add("active");
+      gradeLastHistMs = 0;
+    } else if (next) {
+      endGradeScrubSolo();
+      const wasFloating = proGradeFloating;
+      proGradeOpen = true;
+      proGradeFloating = false;
+      orbPrimaryLayer = "grade";
+      layerPickerPinned = false;
+
+      if (wasFloating) {
+        photoHost?.classList.add("hidden");
+        photoShell?.classList.remove("photo-grade-open");
+        miniOrb?.classList.remove("active");
+        proPanel?.classList.remove("floating-photo-grade");
+        restorePanelToRightCol();
+      }
+      if (S?.camera_mode === "photo") {
+        S.camera_mode = "video";
+        commitSettings(false);
+      }
+      mainEl?.classList.add("pro-grade-open");
       TAB_KEYS.forEach((k) => $(`panel-${k}`)?.classList.add("hidden"));
       proPanel?.classList.remove("hidden");
-      $("right-col").scrollTop = 0;
+      animateReveal(proPanel, "translate3d(20px, 0, 0) scale(0.988)", 380);
+      animateCardCascade(proPanel);
+      if (rightCol) rightCol.scrollTop = 0;
 
       // Brief 3D stack showcase on enter -> settles flat to 2D for grading
       clearTimeout(grade3dFanTimer);
@@ -2471,23 +3081,56 @@
         grade3dFanTimer = setTimeout(() => {
           grade3dIntroActive = false;
           update3dStackVisuals();
-        }, 360);
+        }, 950);
       }
       gradeLastHistMs = 0;
     } else {
+      endGradeScrubSolo();
+      const wasFloating = proGradeFloating;
+      proGradeOpen = false;
+      proGradeFloating = false;
       grade3dInspect = false;
       grade3dIntroActive = false;
       orbHolding = false;
       clearTimeout(grade3dFanTimer);
-      update3dStackVisuals();
-      proPanel?.classList.add("hidden");
-      if (!previewEditorOpen) {
-        $(`panel-${activeTab}`)?.classList.remove("hidden");
-      }
 
-      if (proGradeReturnMode === "photo") {
+      if (wasFloating) {
+        if (orbPrimaryLayer === "grade") {
+          orbPrimaryLayer = "layers";
+        }
         proGradeReturnMode = "video";
-        switchAppMode("photo", { immediateOnRelease: true });
+        if (!immediate && photoHost && !prefersReducedMotion()) {
+          photoHost.getAnimations?.().forEach((a) => a.cancel());
+          const anim = photoHost.animate(
+            [
+              { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+              { opacity: 0, transform: "translate3d(0, -14px, 0) scale(0.93)" },
+            ],
+            { duration: 280, easing: "cubic-bezier(0.4, 0, 0.2, 1)" }
+          );
+          photoGradeCloseAnim = anim;
+          anim.onfinish = () => {
+            if (photoGradeCloseAnim === anim) finalizeFloatingClose();
+          };
+          anim.oncancel = () => {
+            if (photoGradeCloseAnim === anim) photoGradeCloseAnim = null;
+          };
+        } else {
+          finalizeFloatingClose();
+        }
+      } else {
+        mainEl?.classList.remove("pro-grade-open");
+        update3dStackVisuals();
+        proPanel?.classList.add("hidden");
+        if (!previewEditorOpen) {
+          const basePanel = $(`panel-${activeTab}`);
+          basePanel?.classList.remove("hidden");
+          animateReveal(basePanel, "translate3d(-14px, 0, 0) scale(0.992)", 320);
+        }
+        if (proGradeReturnMode === "photo") {
+          proGradeReturnMode = "video";
+          switchAppMode("photo", { immediateOnRelease: true });
+        }
       }
     }
 
@@ -2736,6 +3379,10 @@
       splitHandle.classList.toggle("hidden", !showSplit);
       splitHandle.style.left = `${(gradeSplitPos * 100).toFixed(1)}%`;
       splitHandle.setAttribute("aria-valuenow", String(Math.round(gradeSplitPos * 100)));
+      if (showSplit && !prevSplitShown) {
+        animateReveal(splitHandle, "translate3d(0, 0, 0) scale(0.96)", 260);
+      }
+      prevSplitShown = showSplit;
     }
 
     $("badge-route-obs")?.classList.toggle("active", Boolean(active && boot?.obs_connected));
@@ -2750,19 +3397,21 @@
         : "Enable Pro Output or pick a look to grade live.";
     }
 
-    const camGradeBtn = $("cam-grade-btn");
-    if (camGradeBtn) {
-      camGradeBtn.classList.toggle("amber-active", active);
-      $("cam-grade-label").textContent = active ? "Graded" : "Grade";
-    }
-
     const gradeRecBtn = $("btn-grade-rec");
     if (gradeRecBtn) {
       gradeRecBtn.disabled = !(Boolean(selectedRecPath) && active);
     }
 
     if (gradeLastPhotoFrame && photoGradeRenderer && photoStreamActive) {
-      photoGradeRenderer.render(g, { splitEnabled: false, splitX: 0.5 });
+      photoGradeRenderer.render(g, {
+        forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+        zebras: Boolean(photoZebrasEnabled && S?.camera_mode === "photo"),
+        splitEnabled: false,
+        splitX: 0.5,
+      });
+      if (proGradeOpen) {
+        drawGradeHistogram($("photo-live-canvas"));
+      }
     }
   }
 
@@ -2811,10 +3460,10 @@
       if (st.effectivePhoto && !immediate && !st.hudRevealed && !prefersReducedMotion()) {
         camTop.animate(
           [
-            { opacity: 0, transform: "translate3d(-50%, -8px, 0)" },
+            { opacity: 0, transform: "translate3d(-50%, -12px, 0)" },
             { opacity: 1, transform: "translate3d(-50%, 0, 0)" },
           ],
-          { duration: 150, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+          { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
         );
       }
     }
@@ -2823,10 +3472,10 @@
       if (st.effectivePhoto && !immediate && !st.hudRevealed && !prefersReducedMotion()) {
         camDeck.animate(
           [
-            { opacity: 0, transform: "translate3d(0, 10px, 0)" },
+            { opacity: 0, transform: "translate3d(0, 14px, 0)" },
             { opacity: 1, transform: "translate3d(0, 0, 0)" },
           ],
-          { duration: 150, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+          { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
         );
       }
     }
@@ -2958,17 +3607,17 @@
         const camDeck = document.querySelector(".cam-app-deck");
         camTop?.animate(
           [
-            { opacity: 0, transform: "translate3d(-50%, -8px, 0)" },
+            { opacity: 0, transform: "translate3d(-50%, -12px, 0)" },
             { opacity: 1, transform: "translate3d(-50%, 0, 0)" },
           ],
-          { duration: 150, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+          { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
         );
         camDeck?.animate(
           [
-            { opacity: 0, transform: "translate3d(0, 10px, 0)" },
+            { opacity: 0, transform: "translate3d(0, 14px, 0)" },
             { opacity: 1, transform: "translate3d(0, 0, 0)" },
           ],
-          { duration: 150, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+          { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
         );
       }
     }
@@ -2978,9 +3627,109 @@
     const el = $("cam-toast");
     if (!el) return;
     clearTimeout(toastTimer);
+    if (toastCloseAnim) {
+      toastCloseAnim.cancel();
+      toastCloseAnim = null;
+    }
+    el.getAnimations?.().forEach((a) => a.cancel());
     el.textContent = msg;
     el.classList.remove("hidden");
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+    animateReveal(el, "translate3d(0, -10px, 0) scale(0.94)", 280);
+    toastTimer = setTimeout(() => {
+      if (!prefersReducedMotion()) {
+        const anim = el.animate(
+          [
+            { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+            { opacity: 0, transform: "translate3d(0, -6px, 0) scale(0.96)" },
+          ],
+          { duration: 200, easing: "cubic-bezier(0.4, 0, 0.2, 1)" }
+        );
+        toastCloseAnim = anim;
+        anim.onfinish = () => {
+          if (toastCloseAnim === anim) {
+            toastCloseAnim = null;
+            el.classList.add("hidden");
+          }
+        };
+        anim.oncancel = () => {
+          if (toastCloseAnim === anim) toastCloseAnim = null;
+        };
+      } else {
+        el.classList.add("hidden");
+      }
+    }, 2600);
+  }
+
+  function setPhotoGalleryOpen(open, immediate = false) {
+    const drawer = $("photo-gallery-drawer");
+    if (!drawer) return;
+    if (photoGalleryCloseAnim) {
+      photoGalleryCloseAnim.cancel();
+      photoGalleryCloseAnim = null;
+    }
+    if (open) {
+      drawer.classList.remove("hidden");
+      animateReveal(drawer, "translate3d(0, 16px, 0) scale(0.94)", 340);
+    } else if (!drawer.classList.contains("hidden")) {
+      if (!immediate && !prefersReducedMotion()) {
+        drawer.getAnimations?.().forEach((a) => a.cancel());
+        const anim = drawer.animate(
+          [
+            { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+            { opacity: 0, transform: "translate3d(0, 12px, 0) scale(0.95)" },
+          ],
+          { duration: 220, easing: "cubic-bezier(0.4, 0, 0.2, 1)" }
+        );
+        photoGalleryCloseAnim = anim;
+        anim.onfinish = () => {
+          if (photoGalleryCloseAnim === anim) {
+            photoGalleryCloseAnim = null;
+            drawer.classList.add("hidden");
+          }
+        };
+        anim.oncancel = () => {
+          if (photoGalleryCloseAnim === anim) photoGalleryCloseAnim = null;
+        };
+      } else {
+        drawer.classList.add("hidden");
+      }
+    }
+  }
+
+  function setCliDrawerOpen(open) {
+    const panel = $("cli-drawer-panel");
+    if (!panel) return;
+    if (cliDrawerCloseAnim) {
+      cliDrawerCloseAnim.cancel();
+      cliDrawerCloseAnim = null;
+    }
+    if (open) {
+      panel.classList.remove("hidden");
+      animateReveal(panel, "translate3d(0, 10px, 0)", 320);
+    } else if (!panel.classList.contains("hidden")) {
+      if (!prefersReducedMotion()) {
+        panel.getAnimations?.().forEach((a) => a.cancel());
+        const anim = panel.animate(
+          [
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+            { opacity: 0, transform: "translate3d(0, 8px, 0)" },
+          ],
+          { duration: 200, easing: "cubic-bezier(0.4, 0, 0.2, 1)" }
+        );
+        cliDrawerCloseAnim = anim;
+        anim.onfinish = () => {
+          if (cliDrawerCloseAnim === anim) {
+            cliDrawerCloseAnim = null;
+            panel.classList.add("hidden");
+          }
+        };
+        anim.oncancel = () => {
+          if (cliDrawerCloseAnim === anim) cliDrawerCloseAnim = null;
+        };
+      } else {
+        panel.classList.add("hidden");
+      }
+    }
   }
 
   function syncSettingsUi() {
@@ -3040,7 +3789,7 @@
     $("studio-main").classList.toggle("hidden", effectivePhoto);
     $("studio-bottom-bar").classList.toggle("hidden", effectivePhoto);
     $("photo-app-shell").classList.toggle("hidden", !effectivePhoto);
-    if (!effectivePhoto) $("photo-gallery-drawer").classList.add("hidden");
+    if (!effectivePhoto) setPhotoGalleryOpen(false, true);
 
     document.querySelector(".oled-pill")?.classList.toggle("hidden", effectivePhoto);
     document.querySelector(".tools-pill")?.classList.toggle("hidden", effectivePhoto);
@@ -3055,9 +3804,9 @@
     $("icon-photo-top-action").innerHTML = boot.is_running ? ICON_PATH_STOP : ICON_PATH_VIDEOCAM;
     $("label-photo-top-action").textContent = boot.is_running ? "Stop Camera" : "Start Photo Camera";
 
-    $("photo-obs-note").classList.toggle("hidden", !runningWithObs);
-    $("viewfinder-grid").classList.toggle("hidden", !(effectivePhoto && showViewfinderGrid && !photoStreamActive));
-    $("photo-live-grid")?.classList.toggle("hidden", !(effectivePhoto && showViewfinderGrid && photoStreamActive));
+    animateHiddenToggle($("photo-obs-note"), runningWithObs, "translate3d(0, -6px, 0) scale(0.985)", 240);
+    animateHiddenToggle($("viewfinder-grid"), effectivePhoto && showViewfinderGrid && !photoStreamActive, "scale(1.01)", 220);
+    animateHiddenToggle($("photo-live-grid"), effectivePhoto && showViewfinderGrid && photoStreamActive, "scale(1.01)", 220);
 
     syncPreviewTileHost(effectivePhoto, prevTileRect);
     if (!effectivePhoto && !boot.show_setup) {
@@ -3110,7 +3859,7 @@
       b.classList.toggle("active", b.dataset.camLens === (S.camera_facing || "back"));
     });
 
-    $("cam-apply-pill").classList.toggle("hidden", !(effectivePhoto && boot.is_running && boot.has_pending_heavy_changes));
+    animateHiddenToggle($("cam-apply-pill"), effectivePhoto && boot.is_running && boot.has_pending_heavy_changes, "translate3d(0, -6px, 0) scale(0.94)", 260);
 
     const canSnapNow = Boolean(boot.is_running && boot.launched_without_obs && !S.no_playback);
     $("cam-shutter-btn").disabled = !canSnapNow;
@@ -3163,8 +3912,8 @@
     // Camera & Audio
     $("cam-facing").value = S.camera_facing;
     $("cam-sizing-mode").value = S.camera_sizing_mode;
-    $("cam-ar-block").classList.toggle("hidden", S.camera_sizing_mode !== "ar");
-    $("cam-size-block").classList.toggle("hidden", S.camera_sizing_mode !== "size");
+    animateHiddenToggle($("cam-ar-block"), S.camera_sizing_mode === "ar", "translate3d(0, 6px, 0) scale(0.99)", 240);
+    animateHiddenToggle($("cam-size-block"), S.camera_sizing_mode === "size", "translate3d(0, 6px, 0) scale(0.99)", 240);
 
     document.querySelectorAll("[data-ar]").forEach((b) => b.classList.toggle("active", b.dataset.ar === S.camera_ar));
     $("cam-ar-input").value = S.camera_ar;
@@ -3314,7 +4063,7 @@
       boot.tools_status_label = label;
     }
     $("tools-status-text").textContent = label || "Checking tools...";
-    $("missing-scrcpy-banner").classList.toggle("hidden", Boolean(bins.scrcpy_path));
+    animateHiddenToggle($("missing-scrcpy-banner"), !bins.scrcpy_path, "translate3d(0, -8px, 0) scale(0.985)", 280);
     $("path-scrcpy").value = bins.scrcpy_path || "";
     $("path-adb").value = bins.adb_path || "";
     $("path-obs").value = bins.obs_path || "";
@@ -3461,7 +4210,7 @@
         const dim = p.width && p.height ? `${p.width}×${p.height} · ` : "";
         row.innerHTML = `<div class="top"><span>${escapeHtml(p.name)}</span><span class="pill-val">${escapeHtml(p.extension.toUpperCase())}</span></div><div class="sub">${dim}${kb} KB</div>`;
         row.style.cursor = "pointer";
-        row.onclick = () => invoke("open_path", { path: p.full_path }).catch(() => {});
+        row.onclick = () => openPhotoLightbox(p);
         drawerWell.appendChild(row);
       });
     }
@@ -3540,7 +4289,7 @@
       ? "Start Camera & OBS"
       : "Start Camera";
 
-    $("restart-banner").classList.toggle("hidden", !sess.has_pending_heavy_changes);
+    animateHiddenToggle($("restart-banner"), Boolean(sess.has_pending_heavy_changes), "translate3d(0, -6px, 0) scale(0.985)", 260);
 
     const timerEl = $("session-timer");
     if (sess.is_running) {
@@ -3567,6 +4316,249 @@
     update3dStackVisuals();
   }
 
+  function renderPhoneHealth(health) {
+    const pill = $("phone-health-pill");
+    const txt = $("phone-health-text");
+    const dot = $("phone-health-dot");
+    if (!pill || !txt || !dot) return;
+    if (!health || (health.battery_pct == null && health.temp_c == null)) {
+      pill.classList.add("hidden");
+      return;
+    }
+    const parts = [];
+    if (health.battery_pct != null) parts.push(`${health.battery_pct}%${health.plugged ? "⚡" : ""}`);
+    if (health.temp_c != null) parts.push(`${Math.round(health.temp_c)}°C`);
+    txt.textContent = parts.join(" · ");
+    const tc = Number(health.temp_c || 0);
+    const wasHidden = pill.classList.contains("hidden");
+    pill.classList.remove("hidden", "warm", "hot");
+    if (wasHidden) animateReveal(pill, "translate3d(0, -4px, 0) scale(0.94)", 240);
+    dot.className = "dot mint";
+    if (tc >= 44) {
+      pill.classList.add("hot");
+      dot.className = "dot crimson";
+    } else if (tc >= 40) {
+      pill.classList.add("warm");
+      dot.className = "dot amber";
+    }
+  }
+
+  function renderUpdatePill(info) {
+    const pill = $("btn-update-pill");
+    const lbl = $("lbl-update-pill");
+    if (!pill || !lbl) return;
+    if (info && info.has_update && info.release_url) {
+      latestUpdateUrl = info.release_url;
+      lbl.textContent = `v${info.latest_version} available`;
+      animateHiddenToggle(pill, true, "translate3d(0, -5px, 0) scale(0.94)", 260);
+    } else {
+      latestUpdateUrl = "";
+      pill.classList.add("hidden");
+    }
+  }
+
+  function renderSavedLooks(list) {
+    savedLooks = Array.isArray(list) ? list : [];
+    const wrap = $("grade-saved-looks");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    if (!savedLooks.length) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    savedLooks.forEach((look) => {
+      const chip = document.createElement("span");
+      chip.className = "chip saved-look-chip";
+      const label = document.createElement("span");
+      label.textContent = look.name;
+      label.style.cursor = "pointer";
+      label.onclick = () => {
+        S.color_grade = { ...DEFAULT_COLOR_GRADE, ...look.grade, pro_mode_enabled: true, bypass: false };
+        syncGradeUi();
+        renderPreviewDom();
+        commitSettings(true);
+        debounceObsProGrade();
+      };
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "saved-look-del";
+      del.title = `Delete ${look.name}`;
+      del.textContent = "×";
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        try {
+          const next = await invoke("delete_color_look", { id: look.id });
+          renderSavedLooks(next);
+        } catch (_) {}
+      };
+      chip.appendChild(label);
+      chip.appendChild(del);
+      wrap.appendChild(chip);
+    });
+  }
+
+  function renderSafeFrameGuide() {
+    const overlay = $("photo-safe-guide");
+    const stage = $("photo-viewfinder-stage");
+    const frame = overlay?.querySelector(".safe-guide-frame");
+    const tag = $("safe-guide-tag");
+    const btn = $("cam-guide-btn");
+    const lbl = $("cam-guide-label");
+    if (btn) btn.classList.toggle("active", photoGuideMode !== "off");
+    if (lbl) lbl.textContent = photoGuideMode === "off" ? "Guide" : photoGuideMode;
+    if (!overlay || !stage || !frame) return;
+    if (photoGuideMode === "off" || S?.camera_mode !== "photo") {
+      overlay.classList.add("hidden");
+      prevSafeGuideShown = false;
+      return;
+    }
+    const ratios = { "9:16": 9 / 16, "4:5": 4 / 5, "1:1": 1, "2.39:1": 2.39 };
+    const ratio = ratios[photoGuideMode];
+    if (!ratio) {
+      overlay.classList.add("hidden");
+      prevSafeGuideShown = false;
+      return;
+    }
+    const sw = Math.max(120, stage.clientWidth - 24);
+    const sh = Math.max(120, stage.clientHeight - 160);
+    let fw = sw;
+    let fh = fw / ratio;
+    if (fh > sh) {
+      fh = sh;
+      fw = fh * ratio;
+    }
+    frame.style.width = `${Math.round(fw)}px`;
+    frame.style.height = `${Math.round(fh)}px`;
+    if (tag) tag.textContent = photoGuideMode;
+    overlay.classList.remove("hidden");
+    if (!prevSafeGuideShown) {
+      animateReveal(frame, "translate3d(0, 0, 0) scale(0.96)", 260);
+    }
+    prevSafeGuideShown = true;
+  }
+
+  async function openPhotoLightbox(item) {
+    const box = $("photo-lightbox");
+    const card = box?.querySelector(".photo-lightbox-card");
+    const img = $("lightbox-img");
+    if (!box || !img || !item) return;
+    if (lightboxCloseAnim) {
+      lightboxCloseAnim.cancel();
+      lightboxCloseAnim = null;
+    }
+    lightboxPhotoItem = item;
+    $("lightbox-name").textContent = item.name || "Photo";
+    const kb = Math.max(1, Math.round((item.size_bytes || 0) / 1024));
+    const dim = item.width && item.height ? `${item.width}×${item.height} · ` : "";
+    $("lightbox-sub").textContent = `${dim}${kb} KB`;
+    try {
+      const dataUrl = await invoke("read_photo_data_url", { path: item.full_path });
+      img.src = dataUrl;
+      box.classList.remove("hidden");
+      if (!prefersReducedMotion()) {
+        box.getAnimations?.().forEach((a) => a.cancel());
+        box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+        animateReveal(card, "translate3d(0, 14px, 0) scale(0.93)", 340);
+      }
+    } catch (_) {
+      showCamToast("Could not load photo preview");
+    }
+  }
+
+  function closePhotoLightbox() {
+    const box = $("photo-lightbox");
+    const card = box?.querySelector(".photo-lightbox-card");
+    const img = $("lightbox-img");
+    if (lightboxCloseAnim) {
+      lightboxCloseAnim.cancel();
+      lightboxCloseAnim = null;
+    }
+    const finalize = () => {
+      lightboxCloseAnim = null;
+      if (box) box.classList.add("hidden");
+      if (img) img.removeAttribute("src");
+      lightboxPhotoItem = null;
+    };
+    if (box && !box.classList.contains("hidden") && !prefersReducedMotion()) {
+      box.getAnimations?.().forEach((a) => a.cancel());
+      card?.getAnimations?.().forEach((a) => a.cancel());
+      const anim = box.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 210, easing: "cubic-bezier(0.4, 0, 0.2, 1)" });
+      card?.animate(
+        [
+          { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+          { opacity: 0, transform: "translate3d(0, 10px, 0) scale(0.95)" },
+        ],
+        { duration: 210, easing: "cubic-bezier(0.4, 0, 0.2, 1)" }
+      );
+      lightboxCloseAnim = anim;
+      anim.onfinish = () => {
+        if (lightboxCloseAnim === anim) finalize();
+      };
+      anim.oncancel = () => {
+        if (lightboxCloseAnim === anim) lightboxCloseAnim = null;
+      };
+    } else {
+      finalize();
+    }
+  }
+
+  async function syncObsOutputButtons(connected) {
+    const vBtn = $("btn-obs-vcam-toggle");
+    const rBtn = $("btn-obs-rec-toggle");
+    if (!vBtn || !rBtn) return;
+    vBtn.disabled = !connected;
+    rBtn.disabled = !connected;
+    if (!connected) {
+      vBtn.classList.remove("vcam-on");
+      rBtn.classList.remove("active");
+      vBtn.textContent = "Virtual Cam";
+      rBtn.textContent = "OBS Rec";
+      return;
+    }
+    try {
+      const st = await invoke("obs_get_output_status");
+      vBtn.classList.toggle("vcam-on", Boolean(st?.virtual_cam));
+      vBtn.textContent = st?.virtual_cam ? "VCam On" : "Virtual Cam";
+      rBtn.classList.toggle("active", Boolean(st?.recording));
+      rBtn.textContent = st?.recording ? "OBS Rec ●" : "OBS Rec";
+    } catch (_) {}
+  }
+
+  function animateFramingTo(targetZoom, targetPanX, targetPanY) {
+    if (framingAnimRaf) cancelAnimationFrame(framingAnimRaf);
+    const startZoom = Number(S.live_zoom || 1);
+    const startX = Number(S.live_pan_x || 0);
+    const startY = Number(S.live_pan_y || 0);
+    const t0 = performance.now();
+    const dur = prefersReducedMotion() ? 1 : 300;
+    const tick = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const e = 1 - Math.pow(1 - p, 3);
+      S.live_zoom = Number((startZoom + (targetZoom - startZoom) * e).toFixed(2));
+      S.live_pan_x = Number((startX + (targetPanX - startX) * e).toFixed(2));
+      S.live_pan_y = Number((startY + (targetPanY - startY) * e).toFixed(2));
+      $("slider-zoom").value = String(S.live_zoom);
+      $("slider-pan-x").value = String(S.live_pan_x);
+      $("slider-pan-y").value = String(S.live_pan_y);
+      $("lbl-zoom").textContent = `${S.live_zoom.toFixed(2)}x`;
+      $("lbl-pan-x").textContent = `${Math.round(S.live_pan_x * 100)}%`;
+      $("lbl-pan-y").textContent = `${Math.round(S.live_pan_y * 100)}%`;
+      updateRangeFill($("slider-zoom"));
+      updateRangeFill($("slider-pan-x"));
+      updateRangeFill($("slider-pan-y"));
+      renderPreviewDom();
+      debounceObsFraming();
+      if (p < 1) {
+        framingAnimRaf = requestAnimationFrame(tick);
+      } else {
+        framingAnimRaf = 0;
+        commitSettings(true);
+      }
+    };
+    framingAnimRaf = requestAnimationFrame(tick);
+  }
+
   function applyBootstrap(payload) {
     boot = payload;
     S = payload.settings;
@@ -3584,6 +4576,10 @@
     }
     $("setup-overlay").classList.toggle("hidden", !payload.show_setup);
     $("app-shell").classList.toggle("hidden", payload.show_setup);
+    if (payload.show_setup) {
+      animateReveal($("setup-overlay"), "translate3d(0, 10px, 0) scale(0.992)", 320);
+      animateCardCascade($("setup-overlay"));
+    }
 
     if (payload.preview_customization) {
       applyPreviewCustomization(payload.preview_customization, false);
@@ -3606,11 +4602,17 @@
 
     renderDevices(payload.devices, payload.phone_status_label);
     renderBinaries(payload.binaries, payload.tools_status_label);
+    renderPhoneHealth(payload.phone_health);
+    renderSavedLooks(payload.saved_looks || []);
+    const remDev = $("chk-remember-per-device");
+    if (remDev) remDev.checked = payload.remember_per_device !== false;
     renderObsSources(payload.obs_sources);
+    syncObsOutputButtons(Boolean(payload.obs_connected));
     renderRecordings(payload.recordings);
     renderPhotos(payload.photos || []);
     renderPresets(payload.all_presets, payload.custom_preset_ids, payload.active_preset_id);
     renderCommandAndLogs(payload.command_preview, payload.output_preview);
+    renderSafeFrameGuide();
 
     $("obs-dot").className = `dot ${payload.obs_connected ? "mint" : ""}`;
     $("obs-status-text").textContent = payload.obs_status_label;
@@ -3698,8 +4700,16 @@
 
       if (photoGradeRenderer) {
         photoGradeRenderer.uploadFrame(frame);
-        photoGradeRenderer.render(ensureGradeObj(), { splitEnabled: false, splitX: 0.5 });
+        photoGradeRenderer.render(ensureGradeObj(), {
+          forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+          zebras: Boolean(photoZebrasEnabled),
+          splitEnabled: false,
+          splitX: 0.5,
+        });
         gradeLastPhotoFrame = true;
+        if (proGradeOpen) {
+          drawGradeHistogram(canvas);
+        }
       } else {
         const ctx = canvas.getContext("2d", { alpha: false });
         if (ctx) {
@@ -3886,15 +4896,19 @@
     }
     let left = photoTimerSec;
     const cd = photoStreamActive ? $("photo-shutter-countdown") : $("shutter-countdown");
-    cd.textContent = String(left);
-    cd.classList.remove("hidden");
+    const popTick = (n) => {
+      cd.textContent = String(n);
+      cd.classList.remove("hidden");
+      animateReveal(cd, "scale(1.32)", 260);
+    };
+    popTick(left);
     countdownInterval = setInterval(() => {
       left -= 1;
       if (left <= 0) {
         clearCountdown();
         executeCapturePhoto();
       } else {
-        cd.textContent = String(left);
+        popTick(left);
       }
     }, 1000);
   }
@@ -3902,7 +4916,7 @@
   async function commitSettings(saveDisk) {
     syncSettingsUi();
     const ack = await invoke("update_settings", { settings: S, saveDisk });
-    $("restart-banner").classList.toggle("hidden", !ack.has_pending_heavy_changes);
+    animateHiddenToggle($("restart-banner"), Boolean(ack.has_pending_heavy_changes), "translate3d(0, -6px, 0) scale(0.985)", 260);
     renderCommandAndLogs(ack.command_preview, ack.output_preview);
   }
 
@@ -3954,14 +4968,15 @@
         if (!prefersReducedMotion()) {
           p.animate(
             [
-              { opacity: 0, transform: `translate3d(${dir * 16}px, 0, 0)` },
-              { opacity: 1, transform: "translate3d(0, 0, 0)" },
+              { opacity: 0, transform: `translate3d(${dir * 22}px, 0, 0) scale(0.992)` },
+              { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
             ],
             {
-              duration: 240,
-              easing: "cubic-bezier(0.2, 0, 0, 1)",
+              duration: 320,
+              easing: "cubic-bezier(0.22, 1, 0.36, 1)",
             }
           );
+          animateCardCascade(p);
         }
       } else {
         p.classList.add("hidden");
@@ -4000,18 +5015,31 @@
       };
     });
     $("btn-setup-skip").onclick = async () => applyBootstrap(await invoke("skip_setup"));
-    $("btn-setup-enter").onclick = async () =>
-      applyBootstrap(
-        await invoke("complete_setup", {
-          presetId: setupPresetId,
-          dock: $("setup-dock").checked,
-          autoObs: $("setup-auto-obs").checked,
-          muteMic: $("setup-mute-mic").checked,
-          hideTerm: $("setup-hide-term").checked,
-          createShortcut: $("setup-shortcut").checked,
-          autoDownloadScrcpy: $("setup-auto-scrcpy").checked,
-        })
-      );
+    $("btn-setup-enter").onclick = async () => {
+      const payload = await invoke("complete_setup", {
+        presetId: setupPresetId,
+        dock: $("setup-dock").checked,
+        autoObs: $("setup-auto-obs").checked,
+        muteMic: $("setup-mute-mic").checked,
+        hideTerm: $("setup-hide-term").checked,
+        createShortcut: $("setup-shortcut").checked,
+        autoDownloadScrcpy: $("setup-auto-scrcpy").checked,
+      });
+      if (!payload?.tour_dir && !prefersReducedMotion()) {
+        const ov = $("setup-overlay");
+        if (ov && !ov.classList.contains("hidden")) {
+          const anim = ov.animate(
+            [
+              { opacity: 1, transform: "scale(1)" },
+              { opacity: 0, transform: "scale(0.985)" },
+            ],
+            { duration: 280, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+          );
+          await anim.finished.catch(() => {});
+        }
+      }
+      applyBootstrap(payload);
+    };
 
     // Frameless window controls, titlebar dragging & F11 fullscreen
     $("btn-win-min").onclick = () => invoke("win_minimize").catch(() => {});
@@ -4056,6 +5084,7 @@
     });
     initMaterialTabBar();
     initMaterialRipples();
+    initStudioTooltips();
     $("top-preset-select").onchange = async (e) => applyBootstrap(await invoke("apply_preset", { presetId: e.target.value }));
 
     $("btn-download-scrcpy-top").onclick = () => invoke("download_latest_scrcpy").catch(() => {});
@@ -4113,18 +5142,6 @@
       syncSettingsUi();
       renderPreviewDom();
     };
-    $("cam-grade-btn").onclick = () => {
-      const g = ensureGradeObj();
-      if (!g.pro_mode_enabled) {
-        g.pro_mode_enabled = true;
-        g.bypass = false;
-        if (isGradeNeutral(g)) g.lut_preset = "studio-clean";
-      } else {
-        g.bypass = !g.bypass;
-      }
-      commitSettings(true);
-      debounceObsProGrade();
-    };
     document.querySelectorAll("[data-cam-lens]").forEach((b) => {
       b.onclick = async () => {
         const nextLens = b.dataset.camLens;
@@ -4144,10 +5161,14 @@
       }
     };
     $("btn-cam-apply-now").onclick = () => invoke("apply_live_changes").catch(() => {});
-    $("cam-gallery-btn").onclick = () => $("photo-gallery-drawer").classList.toggle("hidden");
+    $("cam-gallery-btn").onclick = () => {
+      if (proGradeFloating) setProGradeOpen(false);
+      const isClosed = $("photo-gallery-drawer")?.classList.contains("hidden");
+      setPhotoGalleryOpen(Boolean(isClosed));
+    };
     $("cam-folder-btn").onclick = () => invoke("open_photos_dir").catch(() => {});
     $("btn-cam-drawer-folder").onclick = () => invoke("open_photos_dir").catch(() => {});
-    $("btn-cam-drawer-close").onclick = () => $("photo-gallery-drawer").classList.add("hidden");
+    $("btn-cam-drawer-close").onclick = () => setPhotoGalleryOpen(false);
 
     $("btn-dock-cam").onclick = () => invoke("dock_camera_now").then(() => scheduleStageRectSync());
     $("btn-undock-cam").onclick = () => invoke("undock_camera_now");
@@ -4287,8 +5308,42 @@
     wireCropEdge("crop-top", "live_crop_top");
     wireCropEdge("crop-bottom", "live_crop_bottom");
 
-    $("btn-obs-connect").onclick = async () => renderObsSources(await invoke("obs_connect"));
+    $("btn-obs-connect").onclick = async () => {
+      renderObsSources(await invoke("obs_connect"));
+      syncObsOutputButtons(true);
+    };
     $("btn-obs-refresh").onclick = async () => renderObsSources(await invoke("obs_refresh_sources"));
+    $("btn-obs-vcam-toggle").onclick = async () => {
+      try {
+        await invoke("obs_toggle_virtual_cam");
+        syncObsOutputButtons(true);
+      } catch (_) {}
+    };
+    $("btn-obs-rec-toggle").onclick = async () => {
+      try {
+        await invoke("obs_toggle_record");
+        syncObsOutputButtons(true);
+      } catch (_) {}
+    };
+    document.querySelectorAll("#framing-shots-row [data-shot]").forEach((b) => {
+      b.onclick = () => {
+        const shot = b.dataset.shot;
+        if (shot === "wide") animateFramingTo(1.0, 0, 0);
+        else if (shot === "medium") animateFramingTo(1.35, 0, 0);
+        else if (shot === "tight") animateFramingTo(1.75, 0, -0.06);
+        else if (shot === "custom") animateFramingTo(customFramingShot.zoom, customFramingShot.panX, customFramingShot.panY);
+      };
+    });
+    $("btn-shot-save").onclick = () => {
+      customFramingShot = {
+        zoom: Number(S.live_zoom || 1),
+        panX: Number(S.live_pan_x || 0),
+        panY: Number(S.live_pan_y || 0),
+      };
+      $("btn-shot-custom").textContent = `Custom ${customFramingShot.zoom.toFixed(2)}x`;
+      $("btn-shot-custom").classList.add("active");
+      showCamToast("Saved custom framing shot");
+    };
     $("obs-source-select").onchange = (e) => { S.obs_target_source = e.target.value; commitSettings(true); };
     $("obs-source-input").onchange = (e) => { S.obs_target_source = e.target.value; commitSettings(true); };
     $("chk-auto-obs").onchange = (e) => { S.auto_open_obs = e.target.checked; commitSettings(true); };
@@ -4345,7 +5400,14 @@
     $("btn-del-rec").onclick = async () => selectedRecPath && renderRecordings(await invoke("delete_recording", { path: selectedRecPath }));
 
     // Settings
-    $("btn-reopen-setup").onclick = async () => { await invoke("reopen_setup"); boot.show_setup = true; $("setup-overlay").classList.remove("hidden"); $("app-shell").classList.add("hidden"); };
+    $("btn-reopen-setup").onclick = async () => {
+      await invoke("reopen_setup");
+      boot.show_setup = true;
+      const ov = $("setup-overlay");
+      ov.classList.remove("hidden");
+      $("app-shell").classList.add("hidden");
+      animateReveal(ov, "translate3d(0, 10px, 0) scale(0.99)", 300);
+    };
     $("conn-mode").onchange = (e) => { S.connection_mode = e.target.value; commitSettings(true); };
     $("target-device").onchange = (e) => { S.serial = e.target.value; commitSettings(true); };
     $("btn-scan-dev").onclick = () => invoke("scan_devices").catch(() => {});
@@ -4365,6 +5427,127 @@
       try {
         const next = await invoke("delete_custom_preset", { presetId: boot.active_preset_id });
         applyBootstrap(next);
+      } catch (_) {}
+    };
+    $("chk-remember-per-device").onchange = (e) => {
+      invoke("set_remember_per_device", { enabled: e.target.checked }).catch(() => {});
+    };
+    $("btn-wifi-usb-handoff").onclick = async () => {
+      const st = $("wifi-adb-status");
+      st.textContent = "Switching USB phone to wireless ADB...";
+      try {
+        st.textContent = await invoke("wireless_adb_enable_usb_wifi");
+      } catch (err) {
+        st.textContent = String(err || "Wireless handoff failed.");
+      }
+    };
+    $("btn-wifi-pair").onclick = async () => {
+      const st = $("wifi-adb-status");
+      try {
+        st.textContent = await invoke("wireless_adb_pair", {
+          hostPort: $("input-wifi-addr").value || "",
+          code: $("input-wifi-code").value || "",
+        });
+        $("input-wifi-code").value = "";
+      } catch (err) {
+        st.textContent = String(err || "Pairing failed.");
+      }
+    };
+    $("btn-wifi-connect").onclick = async () => {
+      const st = $("wifi-adb-status");
+      try {
+        st.textContent = await invoke("wireless_adb_connect", {
+          hostPort: $("input-wifi-addr").value || "",
+        });
+      } catch (err) {
+        st.textContent = String(err || "Wireless connect failed.");
+      }
+    };
+    $("btn-check-updates").onclick = async () => {
+      const btn = $("btn-check-updates");
+      btn.textContent = "Checking...";
+      try {
+        const info = await invoke("check_app_update");
+        renderUpdatePill(info);
+        $("shortcut-status").textContent = info.has_update
+          ? `Update available: v${info.latest_version} (current v${info.current_version}). Click the top-bar badge to open GitHub Releases.`
+          : `You are up to date (v${info.current_version}).`;
+      } catch (_) {
+        $("shortcut-status").textContent = "Could not check GitHub Releases right now.";
+      } finally {
+        btn.textContent = "Check Updates";
+      }
+    };
+    $("btn-update-pill").onclick = () => {
+      if (latestUpdateUrl) invoke("open_path", { path: latestUpdateUrl }).catch(() => {});
+    };
+    $("cam-guide-btn").onclick = () => {
+      const order = ["off", "9:16", "4:5", "1:1", "2.39:1"];
+      const next = order[(order.indexOf(photoGuideMode) + 1) % order.length];
+      photoGuideMode = next;
+      renderSafeFrameGuide();
+    };
+    $("cam-zebra-btn").onclick = () => {
+      photoZebrasEnabled = !photoZebrasEnabled;
+      $("cam-zebra-btn").classList.toggle("active", photoZebrasEnabled);
+      syncGradeUi();
+      renderPreviewDom();
+    };
+    $("btn-lightbox-close").onclick = closePhotoLightbox;
+    $("btn-lightbox-open").onclick = () => lightboxPhotoItem && invoke("open_path", { path: lightboxPhotoItem.full_path }).catch(() => {});
+    $("btn-lightbox-del").onclick = async () => {
+      if (!lightboxPhotoItem) return;
+      const list = await invoke("delete_photo", { path: lightboxPhotoItem.full_path });
+      renderPhotos(list);
+      closePhotoLightbox();
+    };
+    $("btn-lightbox-copy").onclick = async () => {
+      const img = $("lightbox-img");
+      if (!img?.src || !navigator.clipboard?.write) return;
+      try {
+        const res = await fetch(img.src);
+        const blob = await res.blob();
+        await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+        showCamToast("Copied image to clipboard");
+      } catch (_) {
+        showCamToast("Clipboard copy unavailable");
+      }
+    };
+    $("photo-lightbox").addEventListener("click", (e) => {
+      if (e.target === $("photo-lightbox")) closePhotoLightbox();
+    });
+    const holdRawBtn = $("btn-grade-hold-raw");
+    if (holdRawBtn) {
+      const setRaw = (on) => {
+        if (gradeHoldRaw === on) return;
+        gradeHoldRaw = on;
+        holdRawBtn.classList.toggle("is-raw", on);
+        syncGradeUi();
+        renderPreviewDom();
+      };
+      holdRawBtn.addEventListener("pointerdown", (e) => { if (e.button === 0) setRaw(true); });
+      ["pointerup", "pointercancel", "pointerleave"].forEach((ev) => holdRawBtn.addEventListener(ev, () => setRaw(false)));
+    }
+    $("btn-save-look").onclick = () => {
+      const bar = $("save-look-bar");
+      const openNow = bar.classList.contains("hidden");
+      animateHiddenToggle(bar, openNow, "translate3d(0, -8px, 0) scale(0.98)", 240);
+      if (openNow) $("input-look-name").focus();
+    };
+    $("btn-save-look-cancel").onclick = () => {
+      $("save-look-bar").classList.add("hidden");
+      $("input-look-name").value = "";
+    };
+    $("btn-save-look-confirm").onclick = async () => {
+      const name = ($("input-look-name").value || "").trim();
+      if (!name) return;
+      try {
+        const next = await invoke("save_color_look", { name, grade: ensureGradeObj() });
+        renderSavedLooks(next);
+        const lastChip = $("grade-saved-looks")?.lastElementChild;
+        if (lastChip) animateReveal(lastChip, "scale(0.86)", 240);
+        $("input-look-name").value = "";
+        $("save-look-bar").classList.add("hidden");
       } catch (_) {}
     };
     $("btn-install-shortcuts").onclick = async () => {
@@ -4405,7 +5588,10 @@
     document.querySelectorAll(".drawer-header").forEach((btn) => {
       btn.onclick = () => $(btn.dataset.drawer).classList.toggle("open");
     });
-    $("btn-toggle-cli").onclick = () => $("cli-drawer-panel").classList.toggle("hidden");
+    $("btn-toggle-cli").onclick = () => {
+      const isClosed = $("cli-drawer-panel")?.classList.contains("hidden");
+      setCliDrawerOpen(Boolean(isClosed));
+    };
     $("btn-clear-logs").onclick = () => { $("console-well").innerHTML = ""; invoke("clear_logs").catch(() => {}); };
     $("btn-focus-cam").onclick = () => invoke("focus_camera_window").catch(() => {});
     $("btn-copy-cli").onclick = () => navigator.clipboard?.writeText($("cli-preview-input").value || "");
@@ -4418,8 +5604,12 @@
     };
     $("btn-grade-close").onclick = () => setProGradeOpen(false);
     $("cam-open-grade-btn").onclick = () => {
-      orbPrimaryLayer = "grade";
-      setProGradeOpen(true, "photo");
+      if (proGradeOpen && proGradeFloating) {
+        setProGradeOpen(false);
+      } else {
+        orbPrimaryLayer = "grade";
+        setProGradeOpen(true, "photo");
+      }
     };
 
     const pickBaseTabs = () => {
@@ -4820,6 +6010,7 @@
         if (e.button !== 0) return;
         e.stopPropagation();
         splitDragging = true;
+        splitHandle.classList.add("is-dragging");
         try { splitHandle.setPointerCapture(e.pointerId); } catch (_) {}
         updateSplitFromClientX(e.clientX);
       });
@@ -4829,6 +6020,7 @@
       const stopSplitDrag = (e) => {
         if (!splitDragging) return;
         splitDragging = false;
+        splitHandle.classList.remove("is-dragging");
         try { splitHandle.releasePointerCapture(e.pointerId); } catch (_) {}
       };
       splitHandle.addEventListener("pointerup", stopSplitDrag);
@@ -4885,16 +6077,27 @@
     const wireGradeRange = (id, key, defVal = 0) => {
       const el = $(id);
       if (!el) return;
+      el.addEventListener("pointerdown", (e) => {
+        if (e.button === 0) beginGradeScrubSolo(el.closest(".field"));
+      });
+      ["pointerup", "pointercancel", "lostpointercapture"].forEach((evName) => {
+        el.addEventListener(evName, endGradeScrubSolo);
+      });
       el.oninput = (e) => {
         const g = ensureGradeObj();
         g[key] = parseFloat(e.target.value);
         if (!g.pro_mode_enabled && Math.abs(g[key] - defVal) > 0.005) g.pro_mode_enabled = true;
+        if (g.bypass) g.bypass = false;
         syncGradeUi();
         renderPreviewDom();
         commitSettings(false);
         debounceObsProGrade();
       };
-      el.onchange = () => { commitSettings(true); debounceObsProGrade(); };
+      el.onchange = () => {
+        endGradeScrubSolo();
+        commitSettings(true);
+        debounceObsProGrade();
+      };
       el.ondblclick = () => {
         ensureGradeObj()[key] = defVal;
         commitSettings(true);
@@ -4930,6 +6133,7 @@
         const gCh = Math.max(-0.3, Math.min(0.3, (-dy * 0.866 - dx * 0.5) * 0.28));
         const gr = ensureGradeObj();
         if (!gr.pro_mode_enabled) gr.pro_mode_enabled = true;
+        if (gr.bypass) gr.bypass = false;
         gr[`${prefix}_r`] = Number(r.toFixed(4));
         gr[`${prefix}_g`] = Number(gCh.toFixed(4));
         gr[`${prefix}_b`] = Number(b.toFixed(4));
@@ -4940,6 +6144,8 @@
       pad.addEventListener("pointerdown", (e) => {
         if (e.button !== 0) return;
         dragging = true;
+        pad.classList.add("is-dragging");
+        beginGradeScrubSolo(pad.closest(".color-wheel-item"));
         try { pad.setPointerCapture(e.pointerId); } catch (_) {}
         applyFromPointer(e.clientX, e.clientY);
       });
@@ -4949,6 +6155,8 @@
       const endWheel = (e) => {
         if (!dragging) return;
         dragging = false;
+        pad.classList.remove("is-dragging");
+        endGradeScrubSolo();
         try { pad.releasePointerCapture(e.pointerId); } catch (_) {}
         commitSettings(true);
         debounceObsProGrade();
@@ -4991,8 +6199,18 @@
       commitSettings(true); debounceObsProGrade();
     };
 
-    // Keyboard shortcut 'B' toggles Before/After bypass when Pro Grade is open
+    // Keyboard shortcut 'B' toggles Before/After bypass when Pro Grade is open; Escape closes lightbox / floating Photo Grade
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("photo-lightbox")?.classList.contains("hidden")) {
+        e.preventDefault();
+        closePhotoLightbox();
+        return;
+      }
+      if (e.key === "Escape" && proGradeOpen && proGradeFloating) {
+        e.preventDefault();
+        setProGradeOpen(false);
+        return;
+      }
       if ((e.key === "b" || e.key === "B") && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) {
         const tag = (document.activeElement?.tagName || "").toLowerCase();
         if (tag === "input" || tag === "textarea" || tag === "select") return;
@@ -5005,12 +6223,21 @@
       }
     });
 
-    // Resize / minimize / focus docking synchronization
-    const ro = new ResizeObserver(() => { renderPreviewDom(); scheduleStageRectSync(); });
+    // Resize / minimize / focus docking synchronization (rAF-coalesced to prevent ResizeObserver loops)
+    let roRaf = 0;
+    const ro = new ResizeObserver(() => {
+      if (roRaf) return;
+      roRaf = requestAnimationFrame(() => {
+        roRaf = 0;
+        renderPreviewDom();
+        scheduleStageRectSync();
+      });
+    });
     ro.observe($("preview-stage"));
     ro.observe($("photo-viewfinder-stage"));
     window.addEventListener("resize", () => {
       renderPreviewDom();
+      renderSafeFrameGuide();
       scheduleStageRectSync();
       if (!tabSpring.gliding) snapLiquidTabTo(activeTab, true);
       if (!notchSpring.gliding) {
@@ -5032,6 +6259,19 @@
       listen("studio://obs", (e) => {
         $("obs-dot").className = `dot ${e.payload.connected ? "mint" : ""}`;
         $("obs-status-text").textContent = e.payload.label;
+        syncObsOutputButtons(Boolean(e.payload.connected));
+      }),
+      listen("studio://phone-health", (e) => renderPhoneHealth(e.payload)),
+      listen("studio://preview-customization", (e) => {
+        if (e.payload) applyPreviewCustomization(e.payload, false);
+      }),
+      listen("studio://settings-sync", (e) => {
+        if (e.payload) {
+          S = e.payload;
+          syncSettingsUi();
+          syncGradeUi();
+          renderPreviewDom();
+        }
       }),
       listen("studio://devices", (e) => renderDevices(e.payload.devices, e.payload.phone_status_label)),
       listen("studio://binaries", (e) => renderBinaries(e.payload.binaries, e.payload.tools_status_label)),
@@ -5065,6 +6305,16 @@
 
   // Interactive self-driving visual tour (--verify-tour)
   async function runTour() {
+    const tourErrors = [];
+    const onErr = (ev) => {
+      tourErrors.push(`error: ${ev?.message || ev?.error || String(ev)}`);
+    };
+    const onRej = (ev) => {
+      tourErrors.push(`rejection: ${ev?.reason?.message || String(ev?.reason || ev)}`);
+    };
+    window.addEventListener("error", onErr);
+    window.addEventListener("unhandledrejection", onRej);
+
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const snap = async (stageName, ms = 280) => {
       await wait(ms);
@@ -5072,7 +6322,10 @@
       await wait(140);
     };
 
-    await snap("01_setup_defaults", 520);
+    try {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await invoke("tour_signal", { stageName: "00_boot_interactive", done: false });
+      await snap("01_setup_defaults", 520);
     $("setup-dock").click();
     $("setup-auto-obs").click();
     await snap("02_setup_toggled", 260);
@@ -5127,6 +6380,160 @@
     document.querySelector('[data-cam-ar="16:10"]').click();
     await snap("05c_photo_camera_1610", 320);
 
+    // Verify Photo Mode pill button stays immediately highlighted while hovered + hover tooltip bubble appears
+    const zebraBtnTour = $("cam-zebra-btn");
+    zebraBtnTour.click();
+    zebraBtnTour.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, cancelable: true, pointerId: 30 }));
+    await wait(340);
+    const zebraBg = getComputedStyle(zebraBtnTour).backgroundColor;
+    const tipTour = $("studio-tooltip");
+    if (
+      !zebraBtnTour.classList.contains("active") ||
+      zebraBg !== "rgb(255, 255, 255)" ||
+      !tipTour.classList.contains("visible") ||
+      !tipTour.textContent.toLowerCase().includes("zebra")
+    ) {
+      throw new Error(`Zebra/tooltip check failed: active=${zebraBtnTour.classList.contains("active")} bg=${zebraBg} tipVisible=${tipTour.classList.contains("visible")} tipText="${tipTour.textContent}"`);
+    }
+    await snap("05c2_photo_zebra_tooltip", 120);
+    zebraBtnTour.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, cancelable: true, pointerId: 30 }));
+    zebraBtnTour.click();
+    await wait(120);
+
+    // Verify Photo Mode Safe-Frame Guide cycle (Off -> 9:16 -> Off) & Gallery Drawer open/close
+    $("cam-guide-btn").click();
+    await wait(140);
+    if (
+      $("photo-safe-guide").classList.contains("hidden") ||
+      ($("safe-guide-tag")?.textContent || "").trim() !== "9:16"
+    ) {
+      throw new Error(`Safe-frame guide failed to activate 9:16: hidden=${$("photo-safe-guide").classList.contains("hidden")} tag=${$("safe-guide-tag")?.textContent}`);
+    }
+    for (let g = 0; g < 4; g += 1) $("cam-guide-btn").click();
+    await wait(100);
+    if (!$("photo-safe-guide").classList.contains("hidden")) {
+      throw new Error("Safe-frame guide failed to cycle back to Off");
+    }
+
+    $("cam-gallery-btn").click();
+    await wait(240);
+    if ($("photo-gallery-drawer").classList.contains("hidden")) {
+      throw new Error("Photo Gallery drawer failed to open");
+    }
+    $("btn-cam-drawer-close").click();
+    await wait(320);
+    if (!$("photo-gallery-drawer").classList.contains("hidden")) {
+      throw new Error("Photo Gallery drawer failed to close after animation");
+    }
+
+    // Floating Pro Color Grade in Photos Mode + Save Look bar + Hold: Raw + solo-control scrub transparency assertions
+    $("cam-open-grade-btn").click();
+    await wait(440);
+    const floatHostTour = $("photo-grade-floating-host");
+    const proPanelTour = $("panel-pro-grade");
+    if (!proGradeOpen || !proGradeFloating || proPanelTour?.parentElement !== floatHostTour) {
+      throw new Error("Expected Photo Mode mini orb to open floating Pro Color Grade sheet");
+    }
+    $("btn-save-look").click();
+    await wait(120);
+    if ($("save-look-bar").classList.contains("hidden")) {
+      throw new Error("Save Look bar failed to reveal");
+    }
+    $("btn-save-look-cancel").click();
+    await wait(80);
+    if (!$("save-look-bar").classList.contains("hidden")) {
+      throw new Error("Save Look cancel failed to hide bar");
+    }
+    const holdRawTour = $("btn-grade-hold-raw");
+    holdRawTour.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 28 }));
+    await wait(90);
+    if (!holdRawTour.classList.contains("is-raw")) {
+      throw new Error("Hold: Raw pointerdown failed to engage .is-raw state");
+    }
+    holdRawTour.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerId: 28 }));
+    await wait(90);
+    if (holdRawTour.classList.contains("is-raw")) {
+      throw new Error("Hold: Raw pointerup failed to release .is-raw state");
+    }
+    document.querySelector('#grade-lut-chips [data-lut="warm-film"]').click();
+    const expTour = $("slider-grade-exp");
+    expTour.value = "0.4";
+    expTour.dispatchEvent(new Event("input"));
+    expTour.dispatchEvent(new Event("change"));
+    await snap("05d_photo_grade_floating", 320);
+
+    // Drag Gamma Color Wheel -> panel/HUD/other wheels become fully transparent, only Gamma wheel stays colored
+    const gammaPadTour = $("wheel-gamma");
+    gammaPadTour.scrollIntoView({ block: "center" });
+    await wait(120);
+    const gammaRect = gammaPadTour.getBoundingClientRect();
+    const gCx = gammaRect.left + gammaRect.width * 0.5;
+    const gCy = gammaRect.top + gammaRect.height * 0.5;
+    gammaPadTour.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 21, clientX: gCx, clientY: gCy }));
+    gammaPadTour.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, button: 0, pointerId: 21, clientX: gCx + 24, clientY: gCy - 14 }));
+    await wait(360);
+    const gammaItemStyle = getComputedStyle(gammaPadTour.closest(".color-wheel-item"));
+    const hostBgWheel = getComputedStyle(floatHostTour).backgroundColor;
+    const gammaOp = parseFloat(gammaItemStyle.opacity || "0");
+    const liftOp = parseFloat(getComputedStyle($("wheel-lift").closest(".color-wheel-item")).opacity || "1");
+    if (
+      !floatHostTour.classList.contains("is-scrubbing") ||
+      !$("photo-app-shell").classList.contains("grade-scrubbing") ||
+      hostBgWheel !== "rgba(0, 0, 0, 0)" ||
+      gammaItemStyle.backgroundColor === "rgba(0, 0, 0, 0)" ||
+      gammaItemStyle.borderTopColor === "rgba(0, 0, 0, 0)" ||
+      gammaOp < 0.99 ||
+      liftOp > 0.01
+    ) {
+      throw new Error(`Wheel solo scrub failed: hostBg=${hostBgWheel} itemBg=${gammaItemStyle.backgroundColor} itemBorder=${gammaItemStyle.borderTopColor} gammaOp=${gammaOp} liftOp=${liftOp}`);
+    }
+    await snap("05e_photo_grade_wheel_solo", 160);
+    gammaPadTour.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerId: 21, clientX: gCx + 24, clientY: gCy - 14 }));
+    await wait(360);
+    if (floatHostTour.classList.contains("is-scrubbing") || $("photo-app-shell").classList.contains("grade-scrubbing")) {
+      throw new Error("Wheel release failed to restore floating Photo Color Grade UI");
+    }
+
+    // Drag Temperature Slider -> panel/HUD/other sliders become fully transparent, only Temperature slider stays colored
+    const tempTour = $("slider-grade-temp");
+    tempTour.scrollIntoView({ block: "center" });
+    await wait(120);
+    const tempRect = tempTour.getBoundingClientRect();
+    const tCx = tempRect.left + tempRect.width * 0.72;
+    const tCy = tempRect.top + tempRect.height * 0.5;
+    tempTour.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 22, clientX: tCx, clientY: tCy }));
+    tempTour.value = "0.65";
+    tempTour.dispatchEvent(new Event("input"));
+    await wait(360);
+    const tempFieldStyle = getComputedStyle(tempTour.closest(".field"));
+    const tempBadgeBg = getComputedStyle($("lbl-grade-temp")).backgroundColor;
+    const tempFieldOp = parseFloat(tempFieldStyle.opacity || "0");
+    const tintFieldOp = parseFloat(getComputedStyle($("slider-grade-tint").closest(".field")).opacity || "1");
+    if (
+      !floatHostTour.classList.contains("is-scrubbing") ||
+      $("cam-grade-btn") !== null ||
+      tempBadgeBg !== "rgba(0, 0, 0, 0)" ||
+      tempFieldStyle.backgroundColor === "rgba(0, 0, 0, 0)" ||
+      tempFieldStyle.borderTopColor === "rgba(0, 0, 0, 0)" ||
+      tempFieldOp < 0.99 ||
+      tintFieldOp > 0.01
+    ) {
+      throw new Error(`Slider solo scrub failed: camGradeBtn=${$("cam-grade-btn")} badgeBg=${tempBadgeBg} fieldBg=${tempFieldStyle.backgroundColor} fieldBorder=${tempFieldStyle.borderTopColor} tempOp=${tempFieldOp} tintOp=${tintFieldOp}`);
+    }
+    await snap("05f_photo_grade_slider_solo", 160);
+    tempTour.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerId: 22, clientX: tCx, clientY: tCy }));
+    await wait(360);
+    if (floatHostTour.classList.contains("is-scrubbing")) {
+      throw new Error("Slider release failed to restore floating Photo Color Grade UI");
+    }
+
+    $("btn-grade-reset-all").click();
+    $("btn-grade-close").click();
+    await wait(360);
+    if (proGradeOpen || proGradeFloating || proPanelTour?.parentElement !== $("right-col")) {
+      throw new Error("Closing floating Photo Color Grade failed to reparent panel back into right-col");
+    }
+
     $("cam-grid-btn").click();
     document.querySelector('#mode-notch [data-cammode="video"]').click();
     await wait(700);
@@ -5143,6 +6550,20 @@
 
     document.querySelector('[data-tab="obs"]').click();
     await snap("07_obs_tab", 300);
+
+    // Verify OBS Quick Framing Shots smooth easing animation (Medium 1.35x -> Wide 1.0x)
+    const medShot = document.querySelector('[data-shot="medium"]');
+    const wideShot = document.querySelector('[data-shot="wide"]');
+    medShot?.click();
+    await wait(440);
+    if (Math.abs((S.live_zoom || 1) - 1.35) > 0.02) {
+      throw new Error(`Medium framing shot expected zoom ~1.35, got ${S.live_zoom}`);
+    }
+    wideShot?.click();
+    await wait(440);
+    if (Math.abs((S.live_zoom || 1) - 1.0) > 0.02) {
+      throw new Error(`Wide framing shot expected zoom ~1.0, got ${S.live_zoom}`);
+    }
 
     const setSlider = (id, val) => {
       const el = $(id);
@@ -5180,7 +6601,7 @@
     if (!orbHolding || !orbTour.classList.contains("is-holding")) {
       throw new Error("Expected intentional 460ms hold to engage intense 3D mode");
     }
-    await snap("08b_pro_grade_3d", 340);
+    await snap("08b_pro_grade_3d", 740);
 
     // Release hold -> stays in Pro Grade! Now enable Split Wipe in flat 2D
     window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerId: 11, clientX: holdCx + 36, clientY: holdCy - 24 }));
@@ -5189,7 +6610,10 @@
       throw new Error("Expected hold release to keep Pro Color Grade open without toggling switcher");
     }
     $("btn-grade-split").click();
-    await snap("08c_pro_grade_split", 440);
+    await snap("08c_pro_grade_split", 740);
+    if ($("preview-grade-canvas").style.clipPath !== "") {
+      throw new Error(`Expected flat 2D clipPath to clear after 3D collapse, got: ${$("preview-grade-canvas").style.clipPath}`);
+    }
 
     // Real relaxed 220ms tap (+ 3.6px hand micro-jitter) on Color Wheel -> MUST open [Base Tabs | Preview] without twitching!
     $("btn-grade-split").click();
@@ -5212,7 +6636,7 @@
     ) {
       throw new Error("220ms tap on Color Wheel failed to reveal [Base Tabs | Preview] switcher!");
     }
-    await wait(80);
+    await wait(260);
     const trayEl = $("layer-picker-tray");
     const trayRect = trayEl.getBoundingClientRect();
     const trayOpacity = parseFloat(getComputedStyle(trayEl).opacity || "0");
@@ -5246,7 +6670,18 @@
     document.querySelector('#grade-lut-chips [data-lut="teal-orange"]').click();
     setSlider("slider-grade-temp", -0.35);
     $("btn-grade-3d").click();
-    await snap("08e_pro_grade_teal_3d", 460);
+    await snap("08e_pro_grade_teal_3d", 740);
+    if (
+      $("grade-effects-layer-canvas") !== null ||
+      $("preview-grade-canvas").classList.contains("hidden") ||
+      !($("preview-grade-canvas").style.clipPath || "").startsWith("polygon(") ||
+      $("preview-chicken-wrap").classList.contains("grade-hidden-vec") ||
+      ($("grade-overhang-cutout")?.getAttribute("points") || "").length <= 10
+    ) {
+      throw new Error(
+        `Optical 3D mask check failed: fxCanvas=${$("grade-effects-layer-canvas")} clip=${$("preview-grade-canvas").style.clipPath} vecHidden=${$("preview-chicken-wrap").classList.contains("grade-hidden-vec")} maskPtsLen=${($("grade-overhang-cutout")?.getAttribute("points") || "").length}`
+      );
+    }
 
     // Tap Color Wheel -> click real [Base Tabs] chip -> confirm return to Base Tabs + Layers icon!
     $("btn-grade-3d").click();
@@ -5296,25 +6731,44 @@
 
     document.querySelector('[data-tab="settings"]').click();
     document.querySelector('#drawer-pro-settings .drawer-header').click();
+    if (!$("input-wifi-addr") || !$("input-wifi-code") || !$("btn-wifi-usb-handoff")) {
+      throw new Error("Wireless ADB card controls missing in Settings tab");
+    }
     await snap("11_settings", 320);
 
     document.querySelector('[data-tab="camera"]').click();
     $("btn-toggle-cli").click();
     await snap("12_cli_logs", 320);
 
+    if (tourErrors.length > 0) {
+      throw new Error(`Uncaught JS errors during tour: ${tourErrors.join(" | ")}`);
+    }
     await invoke("tour_signal", { stageName: "done", done: true });
+    } finally {
+      window.removeEventListener("error", onErr);
+      window.removeEventListener("unhandledrejection", onRej);
+    }
   }
 
   async function init() {
-    const bootPromise = invoke("bootstrap_state");
     const eventsPromise = wireBackendEvents();
     enhanceAllSelects();
     wireEvents();
-    const payload = await bootPromise;
+    const payload = await earlyBootPromise;
     applyBootstrap(payload);
     await eventsPromise;
     if (payload.tour_dir) {
-      runTour().catch(() => {});
+      runTour().catch((err) => {
+        console.error("Tour failed:", err);
+        invoke("tour_signal", {
+          stageName: "TOUR_ERR_" + String(err?.message || err).replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 80),
+          done: false,
+        }).catch(() => {});
+      });
+    } else {
+      setTimeout(() => {
+        invoke("check_app_update").then(renderUpdatePill).catch(() => {});
+      }, 2400);
     }
   }
 

@@ -31,24 +31,40 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
             "ffmpeg"
         };
 
-        inner.scrcpy_path = find_tool(exe_scrcpy, &pref_scrcpy, None, &["scrcpy"]);
-        let scrcpy_dir = Path::new(&inner.scrcpy_path)
-            .parent()
-            .map(Path::to_path_buf);
+        let (scrcpy_path, adb_path, ffmpeg_raw, obs_path) = std::thread::scope(|s| {
+            let h_scrcpy_adb = s.spawn(|| {
+                let scrcpy = find_tool(exe_scrcpy, &pref_scrcpy, None, &["scrcpy"]);
+                let scrcpy_dir = Path::new(&scrcpy).parent().map(Path::to_path_buf);
+                let adb = find_tool(
+                    exe_adb,
+                    &pref_adb,
+                    scrcpy_dir.as_deref(),
+                    &["scrcpy", "adb", "platform-tools", "android"],
+                );
+                (scrcpy, scrcpy_dir, adb)
+            });
+            let h_ffmpeg =
+                s.spawn(|| find_tool(exe_ffmpeg, &pref_ffmpeg, None, &["ffmpeg", "yt-dlp"]));
+            let h_obs = s.spawn(|| find_obs(&pref_obs));
 
-        inner.adb_path = find_tool(
-            exe_adb,
-            &pref_adb,
-            scrcpy_dir.as_deref(),
-            &["scrcpy", "adb", "platform-tools", "android"],
-        );
-        inner.ffmpeg_path = find_tool(
-            exe_ffmpeg,
-            &pref_ffmpeg,
-            scrcpy_dir.as_deref(),
-            &["ffmpeg", "yt-dlp"],
-        );
-        inner.obs_path = find_obs(&pref_obs);
+            let (scrcpy, scrcpy_dir, adb) = h_scrcpy_adb.join().unwrap_or_default();
+            let mut ffmpeg = h_ffmpeg.join().unwrap_or_default();
+            if ffmpeg.is_empty() {
+                if let Some(dir) = scrcpy_dir.as_deref() {
+                    let side = dir.join(exe_ffmpeg);
+                    if side.is_file() {
+                        ffmpeg = side.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            let obs = h_obs.join().unwrap_or_default();
+            (scrcpy, adb, ffmpeg, obs)
+        });
+
+        inner.scrcpy_path = scrcpy_path;
+        inner.adb_path = adb_path;
+        inner.ffmpeg_path = ffmpeg_raw;
+        inner.obs_path = obs_path;
         inner
     })
     .await

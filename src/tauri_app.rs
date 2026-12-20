@@ -2,8 +2,9 @@ use crate::binary_finder;
 use crate::color_grade::{self, CubeLut3D};
 use crate::command_builder::{self, BuiltCommand};
 use crate::models::{
-    builtin_presets, AppConfig, CameraInfo, CameraMode, DeviceInfo, EncoderInfo, PhotoFileItem,
-    PresetItem, ProbeResult, RecordingFileItem, ResolvedBinaries, StudioSettings, WindowMode,
+    builtin_presets, AppConfig, CameraInfo, CameraMode, ColorGradeSettings, DeviceInfo,
+    DeviceProfile, EncoderInfo, PhoneHealth, PhotoFileItem, PresetItem, ProbeResult,
+    RecordingFileItem, ResolvedBinaries, SavedColorLook, StudioSettings, WindowMode,
 };
 use crate::obs_ws::{ObsCropMath, ObsEvent, ObsWsClient};
 use crate::photo_stream::{PhotoStreamEvent, PhotoStreamManager};
@@ -11,6 +12,7 @@ use crate::platform;
 use crate::process_controller::{self, ScrcpyManager, SessionEvent};
 use crate::scrcpy_downloader::{self, DownloadProgress};
 use crate::storage;
+use crate::wireless_adb;
 use base64::Engine as _;
 use chrono::Local;
 use regex::{Regex, RegexBuilder};
@@ -63,8 +65,25 @@ pub struct BootstrapPayload {
     pub show_setup: bool,
     pub custom_mascot_data_url: Option<String>,
     pub preview_customization: PreviewCustomizationPayload,
+    pub saved_looks: Vec<SavedColorLook>,
+    pub remember_per_device: bool,
+    pub phone_health: Option<PhoneHealth>,
     pub tour_dir: Option<String>,
     pub logs: Vec<LogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObsOutputStatusPayload {
+    pub virtual_cam: bool,
+    pub recording: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppUpdatePayload {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -196,6 +215,7 @@ pub struct InnerState {
     pub custom_mascot_data_url: Option<String>,
     pub active_lut_slot_b: bool,
     pub cached_custom_lut: Option<(String, Arc<CubeLut3D>)>,
+    pub phone_health: Option<PhoneHealth>,
     pub tour_dir: Option<PathBuf>,
 }
 
@@ -293,9 +313,10 @@ impl InnerState {
             logs: VecDeque::with_capacity(200),
             recordings: Vec::new(),
             photos: Vec::new(),
-            custom_mascot_data_url: load_custom_mascot_data_url(),
+            custom_mascot_data_url: None,
             active_lut_slot_b: false,
             cached_custom_lut: None,
+            phone_health: None,
             tour_dir,
         }
     }
@@ -437,6 +458,9 @@ impl InnerState {
             show_setup: self.show_setup,
             custom_mascot_data_url: effective_mascot,
             preview_customization,
+            saved_looks: self.config.saved_looks.clone(),
+            remember_per_device: self.config.remember_per_device,
+            phone_health: self.phone_health.clone(),
             tour_dir: self
                 .tour_dir
                 .as_ref()
@@ -505,6 +529,63 @@ fn sanitize_hex_bg(raw: &str) -> String {
     } else {
         "#4682b4".to_string()
     }
+}
+
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let parse_parts = |s: &str| -> (u32, u32, u32) {
+        let clean = s
+            .trim()
+            .trim_start_matches('v')
+            .trim_start_matches('V')
+            .split('-')
+            .next()
+            .unwrap_or("");
+        let mut it = clean.split('.');
+        let major = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let minor = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let patch = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        (major, minor, patch)
+    };
+    parse_parts(latest) > parse_parts(current)
+}
+
+fn capture_device_profile(s: &StudioSettings) -> DeviceProfile {
+    DeviceProfile {
+        camera_facing: s.camera_facing.clone(),
+        camera_id: s.camera_id.clone(),
+        camera_ar: s.camera_ar.clone(),
+        camera_size: s.camera_size.clone(),
+        camera_sizing_mode: s.camera_sizing_mode,
+        camera_fps: s.camera_fps,
+        capture_orientation: s.capture_orientation.clone(),
+        color_grade: s.color_grade.clone(),
+    }
+}
+
+fn apply_device_profile(s: &mut StudioSettings, p: &DeviceProfile) {
+    s.camera_facing = p.camera_facing.clone();
+    s.camera_id = p.camera_id.clone();
+    s.camera_ar = p.camera_ar.clone();
+    s.camera_size = p.camera_size.clone();
+    s.camera_sizing_mode = p.camera_sizing_mode;
+    s.camera_fps = p.camera_fps;
+    s.capture_orientation = p.capture_orientation.clone();
+    s.color_grade = p.color_grade.clone();
+}
+
+fn sanitize_look_id(name: &str) -> String {
+    let slug: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-').to_string();
+    let base = if trimmed.is_empty() {
+        "look".to_string()
+    } else {
+        trimmed.chars().take(28).collect()
+    };
+    format!("{base}-{}", Local::now().timestamp_millis() % 1_000_000)
 }
 
 pub fn effective_settings_for_device(
@@ -1002,7 +1083,7 @@ async fn apply_devices_update(
     devices: Vec<DeviceInfo>,
     silent: bool,
 ) {
-    let (should_probe, target_serial, settings_clone, bins_clone, changed) = {
+    let (should_probe, target_serial, settings_clone, bins_clone, changed, query_health_adb) = {
         let mut g = state.inner.lock().await;
         let changed = g.devices != devices;
         g.devices = devices;
@@ -1011,6 +1092,15 @@ async fn apply_devices_update(
             let new_serial = dev.serial.clone();
             let serial_changed = g.detected_serial != new_serial;
             g.detected_serial = new_serial.clone();
+            if serial_changed && g.config.remember_per_device {
+                if let Some(profile) = g.config.device_profiles.get(&new_serial).cloned() {
+                    apply_device_profile(&mut g.settings, &profile);
+                    let _ = app.emit("studio://settings-sync", &g.settings);
+                    let entry =
+                        g.push_log("info", format!("Restored saved profile for {}", dev.model));
+                    let _ = app.emit("studio://log", &entry);
+                }
+            }
             if serial_changed && !silent {
                 let entry = g.push_log(
                     "success",
@@ -1035,16 +1125,26 @@ async fn apply_devices_update(
             if changed {
                 let _ = app.emit("studio://devices", &payload);
             }
+            let adb_for_health =
+                if serial_changed && g.tour_dir.is_none() && !g.binaries.adb_path.trim().is_empty()
+                {
+                    Some(g.binaries.adb_path.clone())
+                } else {
+                    None
+                };
             (
                 do_probe,
                 new_serial,
                 effective_settings_for_device(&g.settings, &g.detected_serial),
                 g.binaries.clone(),
                 changed,
+                adb_for_health,
             )
         } else {
             g.detected_serial.clear();
             g.probed_for_serial.clear();
+            g.phone_health = None;
+            let _ = app.emit("studio://phone-health", &Option::<PhoneHealth>::None);
             if !g.probed_cameras.is_empty() {
                 g.probed_cameras.clear();
             }
@@ -1068,9 +1168,27 @@ async fn apply_devices_update(
                 g.settings.clone(),
                 g.binaries.clone(),
                 changed,
+                None,
             )
         }
     };
+
+    if let Some(adb_path) = query_health_adb {
+        let serial_for_health = target_serial.clone();
+        let app_h = app.clone();
+        let st_h = state.clone();
+        tauri::async_runtime::spawn(async move {
+            let health =
+                process_controller::query_phone_health(&adb_path, &serial_for_health).await;
+            if health.battery_pct.is_some() || health.temp_c.is_some() {
+                let mut g = st_h.inner.lock().await;
+                if g.detected_serial == serial_for_health {
+                    g.phone_health = Some(health.clone());
+                    let _ = app_h.emit("studio://phone-health", &Some(health));
+                }
+            }
+        });
+    }
 
     let _ = changed;
     if should_probe {
@@ -1133,6 +1251,17 @@ mod commands {
         g.has_pending_heavy_changes =
             evaluate_heavy_changes(&g.settings, g.live_applied_settings.as_ref(), g.is_running);
         if save_disk {
+            if g.config.remember_per_device {
+                let active_serial = if !g.settings.serial.trim().is_empty() {
+                    g.settings.serial.trim().to_string()
+                } else {
+                    g.detected_serial.trim().to_string()
+                };
+                if !active_serial.is_empty() {
+                    let profile = capture_device_profile(&g.settings);
+                    g.config.device_profiles.insert(active_serial, profile);
+                }
+            }
             g.save_config_quiet();
         }
         Ok(SettingsUpdateAck {
@@ -2564,6 +2693,301 @@ mod commands {
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     #[tauri::command]
+    pub async fn save_color_look(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+        name: String,
+        grade: ColorGradeSettings,
+    ) -> Result<Vec<SavedColorLook>, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("Enter a name for your color look.".to_string());
+        }
+        let look = SavedColorLook {
+            id: sanitize_look_id(clean_name),
+            name: clean_name.chars().take(48).collect(),
+            grade: ColorGradeSettings {
+                pro_mode_enabled: true,
+                bypass: false,
+                ..grade
+            },
+        };
+        let mut g = state.inner.lock().await;
+        if let Some(existing) = g
+            .config
+            .saved_looks
+            .iter_mut()
+            .find(|l| l.name.eq_ignore_ascii_case(&look.name))
+        {
+            existing.grade = look.grade;
+        } else {
+            g.config.saved_looks.push(look.clone());
+        }
+        if g.config.saved_looks.len() > 24 {
+            let extra = g.config.saved_looks.len() - 24;
+            g.config.saved_looks.drain(0..extra);
+        }
+        g.save_config_quiet();
+        let entry = g.push_log("success", format!("Saved color look: {}", look.name));
+        let _ = app.emit("studio://log", &entry);
+        Ok(g.config.saved_looks.clone())
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn delete_color_look(
+        state: tauri::State<'_, BackendState>,
+        id: String,
+    ) -> Result<Vec<SavedColorLook>, String> {
+        let mut g = state.inner.lock().await;
+        g.config.saved_looks.retain(|l| l.id != id);
+        g.save_config_quiet();
+        Ok(g.config.saved_looks.clone())
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn set_remember_per_device(
+        state: tauri::State<'_, BackendState>,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let mut g = state.inner.lock().await;
+        g.config.remember_per_device = enabled;
+        g.save_config_quiet();
+        Ok(enabled)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn read_photo_data_url(path: String) -> Result<String, String> {
+        let photos_dir = storage::default_photos_dir();
+        let canon_dir = std::fs::canonicalize(&photos_dir)
+            .map_err(|e| format!("Could not resolve photos folder: {e}"))?;
+        let canon_file =
+            std::fs::canonicalize(&path).map_err(|_| "Photo file does not exist.".to_string())?;
+        if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+            return Err("Refused to read file outside the photos folder.".to_string());
+        }
+        let meta = std::fs::metadata(&canon_file)
+            .map_err(|e| format!("Could not read photo metadata: {e}"))?;
+        if meta.len() > 25 * 1024 * 1024 {
+            return Err("Photo file is too large to preview inline.".to_string());
+        }
+        let ext = canon_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            _ => return Err("Unsupported photo format.".to_string()),
+        };
+        let bytes =
+            std::fs::read(&canon_file).map_err(|e| format!("Could not read photo file: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(format!("data:{mime};base64,{b64}"))
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn get_phone_health(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+    ) -> Result<Option<PhoneHealth>, String> {
+        let (adb, serial) = {
+            let g = state.inner.lock().await;
+            (g.binaries.adb_path.clone(), g.detected_serial.clone())
+        };
+        if adb.trim().is_empty() || serial.trim().is_empty() {
+            return Ok(None);
+        }
+        let health = process_controller::query_phone_health(&adb, &serial).await;
+        if health.battery_pct.is_some() || health.temp_c.is_some() {
+            let mut g = state.inner.lock().await;
+            g.phone_health = Some(health.clone());
+            let _ = app.emit("studio://phone-health", &Some(health.clone()));
+            Ok(Some(health))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn obs_get_output_status(
+        state: tauri::State<'_, BackendState>,
+    ) -> Result<ObsOutputStatusPayload, String> {
+        if !state.obs_ws.is_connected() {
+            return Ok(ObsOutputStatusPayload {
+                virtual_cam: false,
+                recording: false,
+            });
+        }
+        let virtual_cam = state.obs_ws.get_virtual_cam_active().await.unwrap_or(false);
+        let recording = state.obs_ws.get_record_active().await.unwrap_or(false);
+        Ok(ObsOutputStatusPayload {
+            virtual_cam,
+            recording,
+        })
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn obs_toggle_virtual_cam(
+        state: tauri::State<'_, BackendState>,
+    ) -> Result<bool, String> {
+        if !state.obs_ws.is_connected() {
+            return Err("OBS WebSocket is not connected.".to_string());
+        }
+        state.obs_ws.toggle_virtual_cam().await
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn obs_toggle_record(state: tauri::State<'_, BackendState>) -> Result<bool, String> {
+        if !state.obs_ws.is_connected() {
+            return Err("OBS WebSocket is not connected.".to_string());
+        }
+        state.obs_ws.toggle_record().await
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn check_app_update() -> Result<AppUpdatePayload, String> {
+        const CURRENT: &str = env!("CARGO_PKG_VERSION");
+        const API_URL: &str =
+            "https://api.github.com/repos/VoidDarcy/ScrcpyCamStudio/releases/latest";
+        const FALLBACK_URL: &str = "https://github.com/VoidDarcy/ScrcpyCamStudio/releases";
+        let none_payload = || AppUpdatePayload {
+            current_version: CURRENT.to_string(),
+            latest_version: CURRENT.to_string(),
+            has_update: false,
+            release_url: FALLBACK_URL.to_string(),
+        };
+
+        let Ok(client) = reqwest::Client::builder()
+            .https_only(true)
+            .user_agent(format!("ScrcpyCamStudio/{CURRENT}"))
+            .timeout(Duration::from_secs(8))
+            .build()
+        else {
+            return Ok(none_payload());
+        };
+
+        let Ok(resp) = client.get(API_URL).send().await else {
+            return Ok(none_payload());
+        };
+        if !resp.status().is_success() {
+            return Ok(none_payload());
+        }
+        let Ok(json_val) = resp.json::<serde_json::Value>().await else {
+            return Ok(none_payload());
+        };
+        let tag = json_val
+            .get("tag_name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(CURRENT);
+        let raw_url = json_val
+            .get("html_url")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(FALLBACK_URL);
+        let safe_url = if raw_url.starts_with("https://github.com/VoidDarcy/ScrcpyCamStudio/") {
+            raw_url.to_string()
+        } else {
+            FALLBACK_URL.to_string()
+        };
+        Ok(AppUpdatePayload {
+            current_version: CURRENT.to_string(),
+            latest_version: tag.trim_start_matches(['v', 'V']).to_string(),
+            has_update: is_newer_semver(CURRENT, tag),
+            release_url: safe_url,
+        })
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn wireless_adb_pair(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+        host_port: String,
+        code: String,
+    ) -> Result<String, String> {
+        let adb = { state.inner.lock().await.binaries.adb_path.clone() };
+        let msg = wireless_adb::pair_device(&adb, &host_port, &code).await?;
+        let mut g = state.inner.lock().await;
+        let entry = g.push_log("success", msg.clone());
+        let _ = app.emit("studio://log", &entry);
+        Ok(msg)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn wireless_adb_connect(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+        host_port: String,
+    ) -> Result<String, String> {
+        let adb = { state.inner.lock().await.binaries.adb_path.clone() };
+        let msg = wireless_adb::connect_device(&adb, &host_port).await?;
+        let entry = {
+            let mut g = state.inner.lock().await;
+            g.push_log("success", msg.clone())
+        };
+        let _ = app.emit("studio://log", &entry);
+        if let Ok(devs) = process_controller::scan_adb_devices(&adb).await {
+            apply_devices_update(&app, state.inner(), devs, false).await;
+        }
+        Ok(msg)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn wireless_adb_disconnect(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+        host_port: String,
+    ) -> Result<String, String> {
+        let adb = { state.inner.lock().await.binaries.adb_path.clone() };
+        let msg = wireless_adb::disconnect_device(&adb, &host_port).await?;
+        let entry = {
+            let mut g = state.inner.lock().await;
+            g.push_log("info", msg.clone())
+        };
+        let _ = app.emit("studio://log", &entry);
+        if let Ok(devs) = process_controller::scan_adb_devices(&adb).await {
+            apply_devices_update(&app, state.inner(), devs, true).await;
+        }
+        Ok(msg)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn wireless_adb_enable_usb_wifi(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+    ) -> Result<String, String> {
+        let (adb, serial) = {
+            let g = state.inner.lock().await;
+            (
+                g.binaries.adb_path.clone(),
+                effective_settings_for_device(&g.settings, &g.detected_serial).serial,
+            )
+        };
+        let msg = wireless_adb::enable_usb_to_wifi(&adb, &serial).await?;
+        let entry = {
+            let mut g = state.inner.lock().await;
+            g.push_log("success", msg.clone())
+        };
+        let _ = app.emit("studio://log", &entry);
+        if let Ok(devs) = process_controller::scan_adb_devices(&adb).await {
+            apply_devices_update(&app, state.inner(), devs, false).await;
+        }
+        Ok(msg)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
     pub async fn pick_tool_path(kind: String) -> Result<Option<String>, String> {
         let filter_name = match kind.as_str() {
             "obs" => "OBS Studio Executable (obs64.exe)",
@@ -2809,7 +3233,9 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
     let photo_stream_mgr = PhotoStreamManager::new(photo_tx);
     let obs_ws = ObsWsClient::new(obs_tx);
     let dock_notify = Arc::new(Notify::new());
-    let inner = Arc::new(Mutex::new(InnerState::new(tour_dir)));
+    let initial_state = InnerState::new(tour_dir);
+    let use_custom_icon = initial_state.config.use_preview_as_app_icon;
+    let inner = Arc::new(Mutex::new(initial_state));
     let backend = BackendState {
         inner,
         scrcpy_mgr,
@@ -2832,18 +3258,26 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     platform::send_window_to_background_no_activate(host_hwnd);
                 }
             }
-            if !is_tour_mode {
-                let cfg = storage::load_config();
-                let icon_png = storage::custom_app_icon_png_file();
-                if cfg.use_preview_as_app_icon && icon_png.exists() {
-                    if let Ok(bytes) = std::fs::read(&icon_png) {
-                        if let Ok((rgba, w, h)) = storage::decode_png_rgba(&bytes) {
-                            if let Some(win) = handle.get_webview_window("main") {
-                                let _ = win.set_icon(tauri::image::Image::new_owned(rgba, w, h));
-                            }
+            if !is_tour_mode && use_custom_icon {
+                let h_icon = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        let icon_png = storage::custom_app_icon_png_file();
+                        if !icon_png.exists() {
+                            return None;
+                        }
+                        let bytes = std::fs::read(&icon_png).ok()?;
+                        storage::decode_png_rgba(&bytes).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some((rgba, w, h)) = decoded {
+                        if let Some(win) = h_icon.get_webview_window("main") {
+                            let _ = win.set_icon(tauri::image::Image::new_owned(rgba, w, h));
                         }
                     }
-                }
+                });
             }
             let st_sess = backend_setup.clone();
             let h_sess = handle.clone();
@@ -3046,6 +3480,33 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     let _ = h_media.emit("studio://photos", &phs);
                 });
 
+                // Load optional legacy mascot off-thread after first paint
+                let st_mascot = st_boot.clone();
+                let h_mascot = h_boot.clone();
+                tauri::async_runtime::spawn(async move {
+                    let legacy_url = tokio::task::spawn_blocking(load_custom_mascot_data_url)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(url) = legacy_url {
+                        let preview_payload = {
+                            let mut g = st_mascot.inner.lock().await;
+                            g.custom_mascot_data_url = Some(url);
+                            if g.config.custom_preview_svg_path.trim().is_empty() {
+                                Some(build_preview_customization(
+                                    &g.config,
+                                    g.custom_mascot_data_url.as_deref(),
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(payload) = preview_payload {
+                            let _ = h_mascot.emit("studio://preview-customization", &payload);
+                        }
+                    }
+                });
+
                 let cfg = { st_boot.inner.lock().await.config.clone() };
                 let bins = binary_finder::detect_all(&cfg).await;
                 let bin_payload = {
@@ -3200,6 +3661,19 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::list_photos,
             commands::open_photos_dir,
             commands::delete_photo,
+            commands::save_color_look,
+            commands::delete_color_look,
+            commands::set_remember_per_device,
+            commands::read_photo_data_url,
+            commands::get_phone_health,
+            commands::obs_get_output_status,
+            commands::obs_toggle_virtual_cam,
+            commands::obs_toggle_record,
+            commands::check_app_update,
+            commands::wireless_adb_pair,
+            commands::wireless_adb_connect,
+            commands::wireless_adb_disconnect,
+            commands::wireless_adb_enable_usb_wifi,
             commands::pick_tool_path,
             commands::pick_record_dir,
             commands::auto_detect_tools,
@@ -3330,5 +3804,14 @@ mod tests {
         };
         let kept = effective_settings_for_device(&explicit, "SER-123");
         assert_eq!(kept.serial, "PINNED-999");
+    }
+
+    #[test]
+    fn is_newer_semver_compares_tags_accurately() {
+        assert!(is_newer_semver("1.0.1", "v1.0.2"));
+        assert!(is_newer_semver("1.0.1", "v1.1.0"));
+        assert!(is_newer_semver("1.0.1", "2.0.0"));
+        assert!(!is_newer_semver("1.0.1", "v1.0.1"));
+        assert!(!is_newer_semver("1.0.1", "v1.0.0"));
     }
 }
