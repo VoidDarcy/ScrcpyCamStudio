@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.0)'
+        description: 'Release tag (e.g. v1.1.1)'
         required: true
-        default: 'v1.1.0'
+        default: 'v1.1.1'
         type: string
       prerelease:
         description: 'Mark as pre-release?'
@@ -94,7 +94,7 @@ jobs:
 
           $tag = $env:RELEASE_TAG
           $ver = ($tag -replace '^v', '') -replace '-.*$', ''
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.0" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.1" }
 
           $portableName = "ScrcpyCamStudio-$tag-Portable.exe"
           $portablePath = Join-Path $releaseDir $portableName
@@ -143,10 +143,10 @@ jobs:
           - Includes **Pro Color Grade** (WebGL2 preview, 3-way wheels, ``.cube`` 3D LUTs, OBS sync, interactive 3D layer stack), **Standalone Photos Mode** (fullscreen WebCodecs viewfinder), and **Custom SVG Preview Canvas** with optional app-icon sync.
 
           ### What's New in $tag
-          - **Floating Photo Color Grading & Solo-Scrub Preview:** Open Pro Color Grade right over the live Photos viewfinder; dragging any color wheel or slider fades the rest of the sheet fully transparent (keeping only the active control in a frosted translucent outline with flushed readouts) so you can judge grades live.
-          - **Optical 3D Color-Grade Layer Stack:** Spring-animated perspective glass tile displays pure grade-tinted gel on the overhang, pixel-aligned WebGL2 graded output strictly in the overlap region, and raw ungraded preview underneath.
-          - **Studio Creator Tools:** Added **Safe-Frame Guides** (``9:16``, ``4:5``, ``1:1``, ``2.39:1``), **Overexposure Zebras**, **Hold: Raw** instant A/B compare, **Custom Saved Looks**, **OBS Quick Framing Shots** (``Wide``, ``Medium``, ``Tight``, ``Custom``) + OBS Virtual Cam / Record toggles, **Per-Device Profiles**, **Phone Battery/Thermal Telemetry**, **Update Checker**, **Frosted Hover Tooltips**, and **Wireless ADB (Phase 1)** (``1-Click USB -> Wi-Fi`` + 6-digit pairing).
-          - **Fluid Non-Linear Animations & Faster Startup:** Added non-linear GPU-composited transitions across tabs, cards, drawers, pills, countdowns, and framing controls; fixed ``ResizeObserver`` layout loops; parallelized tool discovery, deferred non-critical boot I/O, removed duplicate assets, and enabled full LTO (~573 KB smaller ``.exe``, ~0.5s interactive boot).
+          - **Live Camera Tiled Directly Inside Studio (Zero Floating Title Bar):** Standalone ``Start Camera`` sessions now stream via zero-latency WebCodecs H.264 directly inside the rounded preview tile in Videos mode and fullscreen in Photos mode (with zero-restart Videos <-> Photos switching). OBS & recording sessions keep ``ScrcpyCam-OBS`` tucked cleanly behind Studio at full native resolution for crisp OBS Window Capture while mirroring pure client-area frames at ~30 fps into the Studio WebGL2 preview tile.
+          - **Real-Time Color Grading on Live Video, OBS & Photos:** Pro Color Grade (LUTs, tone/WB sliders, 3-way wheels, Before/After Split Wipe, live RGB histogram, and 3D Optical Layer Stack) now renders live directly onto the tiled camera feed.
+          - **Automatic OBS WebSocket Connect & Source Matching:** Studio now auto-connects to OBS WebSocket v5 on startup, after launching OBS, and on-demand when grading, auto-matches your real OBS Window Capture source targeting ``ScrcpyCam-OBS``, updates the ``OBS LUT`` status badge live, and syncs the 33^3 ``.cube`` LUT, Color, and Crop filters automatically.
+          - **Clean Graded Photo Captures:** Saved PNG captures in Photos mode now always bake in the exact WebGL2 color grade without preview zebra stripes or raw-hold overlays.
           "@
 
           gh release view "$tag" *> $null

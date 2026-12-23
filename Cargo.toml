@@ -1,6 +1,6 @@
 [package]
 name = "scrcpy-cam-studio"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Native standalone desktop companion for turning an Android phone into a webcam for OBS Studio via scrcpy."
 

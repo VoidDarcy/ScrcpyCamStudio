@@ -528,6 +528,60 @@ impl ObsWsClient {
         names
     }
 
+    /// Inspects OBS inputs to find the Window Capture source targeting `window_title`
+    /// (e.g. `ScrcpyCam-OBS`) or `scrcpy`, falling back to the first `window_capture` input.
+    pub async fn find_scrcpy_window_capture_source(&self, window_title: &str) -> Option<String> {
+        let resp = self.send_request("GetInputList", None, 3000).await;
+        if !resp.ok {
+            return None;
+        }
+        let inputs = resp.data.get("inputs").and_then(Value::as_array)?;
+        let title_lower = window_title.trim().to_ascii_lowercase();
+        let mut first_win_cap: Option<String> = None;
+
+        for item in inputs {
+            let kind = item
+                .get("inputKind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let name = item
+                .get("inputName")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let name_lower = name.to_ascii_lowercase();
+            if !title_lower.is_empty() && name_lower == title_lower {
+                return Some(name.to_string());
+            }
+            if kind.contains("window_capture") {
+                if first_win_cap.is_none() {
+                    first_win_cap = Some(name.to_string());
+                }
+                let set_resp = self
+                    .send_request("GetInputSettings", Some(json!({ "inputName": name })), 2000)
+                    .await;
+                if set_resp.ok {
+                    let win_val = set_resp
+                        .data
+                        .get("inputSettings")
+                        .and_then(|s| s.get("window"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if (!title_lower.is_empty() && win_val.contains(&title_lower))
+                        || win_val.contains("scrcpy")
+                    {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+        first_win_cap
+    }
+
     pub async fn ensure_and_set_filter(
         &self,
         source_name: &str,

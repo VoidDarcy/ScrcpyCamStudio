@@ -33,6 +33,12 @@
   let photoStreamActive = false;
   let photoUseSoftDecode = false;
   let photoFitMode = "cover";
+  // Live tiled mirror stream state (Videos Mode when scrcpy.exe runs for OBS/Rec)
+  let mirrorWs = null;
+  let mirrorWsUrl = "";
+  let mirrorStreamActive = false;
+  let lastMirrorFrame = null; // { w, h, rgba }
+  let liveTileHasVideoFrame = false;
   let modeMorphState = null;
   let tabSuppressClick = false;
   let notchSuppressClick = false;
@@ -799,9 +805,7 @@
         renderCommandAndLogs(ack.command_preview, ack.output_preview);
       })
       .catch(() => {});
-    if (prevMode === "photo" && nextMode === "video" && photoStreamActive) {
-      invoke("stop_session").catch(() => {});
-    } else if (
+    if (
       prevMode === "video" &&
       nextMode === "photo" &&
       boot.is_running &&
@@ -809,6 +813,16 @@
       !photoStreamActive
     ) {
       invoke("apply_live_changes").catch(() => {});
+    } else if (photoStreamActive) {
+      // Seamless continuous WebCodecs stream across Videos <-> Photos with zero restart
+      if (nextMode === "video") {
+        $("photo-live-canvas")?.classList.add("hidden");
+      } else {
+        $("photo-live-canvas")?.classList.remove("hidden");
+        $("preview-live-raw-canvas")?.classList.add("hidden");
+      }
+      renderPreviewDom();
+      update3dStackVisuals();
     }
   }
 
@@ -1832,6 +1846,14 @@
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
       },
+      uploadRgbaPixels(width, height, rgbaBytes) {
+        if (disposed || gl.isContextLost() || !rgbaBytes || width <= 0 || height <= 0) return;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, frameTex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+      },
       render(grade, opts = {}) {
         if (disposed || gl.isContextLost()) return;
         const g = grade || DEFAULT_COLOR_GRADE;
@@ -1977,11 +1999,128 @@
     }
   }
 
+  function isLiveTiledCameraActive() {
+    return Boolean((mirrorStreamActive || (photoStreamActive && liveTileHasVideoFrame)) && S?.camera_mode !== "photo");
+  }
+
+  function ensurePreviewGlReady(w, h) {
+    const glCanvas = $("preview-grade-canvas");
+    if (!glCanvas) return null;
+    if (w > 0 && h > 0 && (glCanvas.width !== w || glCanvas.height !== h)) {
+      glCanvas.width = w;
+      glCanvas.height = h;
+    }
+    if (previewGradeRenderer?.isDisposed?.()) {
+      previewGradeRenderer = null;
+    }
+    if (!previewGradeRenderer) {
+      previewGradeRenderer = createWebGLGradeRenderer(glCanvas);
+      if (previewGradeRenderer && gradeCustomLutRgb17) {
+        previewGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+      }
+    }
+    return previewGradeRenderer;
+  }
+
+  function applyLiveTileTransform(el, includeMirror) {
+    if (!el || !S) return;
+    const tile = $("preview-tile");
+    const tw = tile?.clientWidth || 320;
+    const th = tile?.clientHeight || 200;
+    const px = spring.panX.cur * tw * 0.36;
+    const py = spring.panY.cur * th * 0.36;
+    const mirrorSign = includeMirror && (S.capture_orientation || "").startsWith("flip") ? -1 : 1;
+    const sx = spring.zoom.cur * mirrorSign;
+    const sy = spring.zoom.cur;
+    if (Math.abs(px) > 0.2 || Math.abs(py) > 0.2 || Math.abs(sx - 1) > 0.002 || Math.abs(sy - 1) > 0.002) {
+      el.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
+    } else {
+      el.style.transform = "";
+    }
+  }
+
+  function renderLiveTileWithCurrentGrade() {
+    if (document.hidden || !isLiveTiledCameraActive() || !S) return;
+    const glCanvas = $("preview-grade-canvas");
+    const rawCanvas = $("preview-live-raw-canvas");
+    const vecWrap = $("preview-chicken-wrap");
+    if (!glCanvas || !vecWrap) return;
+
+    const g = ensureGradeObj();
+    const in3dOptical = Boolean(is3dPhysicallyFanned() && S?.camera_mode !== "photo");
+    const useMirrorFlip = Boolean(photoStreamActive && !mirrorStreamActive);
+
+    if (mirrorStreamActive && lastMirrorFrame) {
+      const { w, h, rgba } = lastMirrorFrame;
+      const renderer = ensurePreviewGlReady(w, h);
+      if (renderer) {
+        renderer.uploadRgbaPixels(w, h, rgba);
+        renderer.render(g, {
+          forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+          zebras: false,
+          splitEnabled: gradeSplitEnabled && proGradeOpen && !proGradeFloating && !in3dOptical,
+          splitX: gradeSplitPos,
+        });
+      }
+      if (rawCanvas && in3dOptical) {
+        if (rawCanvas.width !== w || rawCanvas.height !== h) {
+          rawCanvas.width = w;
+          rawCanvas.height = h;
+        }
+        const rctx = rawCanvas.getContext("2d", { alpha: false });
+        if (rctx) {
+          rctx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), w, h), 0, 0);
+        }
+      }
+    } else if (photoStreamActive && liveTileHasVideoFrame && previewGradeRenderer) {
+      previewGradeRenderer.render(g, {
+        forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+        zebras: false,
+        splitEnabled: gradeSplitEnabled && proGradeOpen && !proGradeFloating && !in3dOptical,
+        splitX: gradeSplitPos,
+      });
+    }
+
+    vecWrap.classList.add("grade-hidden-vec");
+    applyLiveTileTransform(glCanvas, useMirrorFlip);
+    if (rawCanvas) {
+      applyLiveTileTransform(rawCanvas, useMirrorFlip);
+      rawCanvas.classList.toggle("hidden", !in3dOptical);
+    }
+
+    if (in3dOptical) {
+      if (isGradeActive(g)) {
+        glCanvas.classList.remove("hidden");
+      } else {
+        glCanvas.style.clipPath = "";
+        glCanvas.classList.add("hidden");
+      }
+      sync3dOpticalClipAndMask();
+    } else {
+      glCanvas.style.clipPath = "";
+      glCanvas.classList.remove("hidden");
+      sync3dOpticalClipAndMask();
+    }
+    if (proGradeOpen) {
+      drawGradeHistogram(glCanvas);
+    }
+  }
+
   function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
     if (document.hidden) return;
     const glCanvas = $("preview-grade-canvas");
+    const rawCanvas = $("preview-live-raw-canvas");
     const vecWrap = $("preview-chicken-wrap");
     if (!glCanvas || !vecWrap || !S) return;
+    if (isLiveTiledCameraActive()) {
+      renderLiveTileWithCurrentGrade();
+      return;
+    }
+    if (rawCanvas) {
+      rawCanvas.classList.add("hidden");
+      rawCanvas.style.transform = "";
+    }
+    glCanvas.style.transform = "";
     const g = ensureGradeObj();
     const useGl = Boolean(g.pro_mode_enabled && (!g.bypass || gradeSplitEnabled || proGradeOpen));
     if (!useGl) {
@@ -3402,7 +3541,7 @@
       gradeRecBtn.disabled = !(Boolean(selectedRecPath) && active);
     }
 
-    if (gradeLastPhotoFrame && photoGradeRenderer && photoStreamActive) {
+    if (gradeLastPhotoFrame && photoGradeRenderer && photoStreamActive && S?.camera_mode === "photo") {
       photoGradeRenderer.render(g, {
         forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
         zebras: Boolean(photoZebrasEnabled && S?.camera_mode === "photo"),
@@ -3412,6 +3551,9 @@
       if (proGradeOpen) {
         drawGradeHistogram($("photo-live-canvas"));
       }
+    }
+    if (isLiveTiledCameraActive()) {
+      renderLiveTileWithCurrentGrade();
     }
   }
 
@@ -4633,12 +4775,80 @@
     } else {
       disconnectPhotoStream();
     }
+    if (payload.mirror_stream_ws_url) {
+      connectMirrorStream(payload.mirror_stream_ws_url);
+    } else {
+      disconnectMirrorStream();
+    }
     scheduleStageRectSync();
+  }
+
+  function disconnectMirrorStream() {
+    mirrorWsUrl = "";
+    mirrorStreamActive = false;
+    lastMirrorFrame = null;
+    if (mirrorWs) {
+      try {
+        mirrorWs.onopen = mirrorWs.onmessage = mirrorWs.onerror = mirrorWs.onclose = null;
+        mirrorWs.close();
+      } catch (_) {}
+      mirrorWs = null;
+    }
+    const rawCanvas = $("preview-live-raw-canvas");
+    if (rawCanvas) {
+      rawCanvas.classList.add("hidden");
+      rawCanvas.width = 1;
+      rawCanvas.height = 1;
+    }
+    renderPreviewDom();
+    update3dStackVisuals();
+  }
+
+  function connectMirrorStream(wsUrl) {
+    if (!wsUrl) {
+      disconnectMirrorStream();
+      return;
+    }
+    if (mirrorWs && mirrorWsUrl === wsUrl && mirrorWs.readyState <= WebSocket.OPEN) {
+      return;
+    }
+    disconnectMirrorStream();
+    mirrorWsUrl = wsUrl;
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = "arraybuffer";
+    mirrorWs = ws;
+
+    ws.onmessage = (ev) => {
+      if (document.hidden || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 6) return;
+      const bytes = new Uint8Array(ev.data);
+      if (bytes[0] !== 0x52) return;
+      const view = new DataView(ev.data);
+      const w = view.getUint16(2, true);
+      const h = view.getUint16(4, true);
+      const expected = w * h * 4;
+      if (w < 16 || h < 16 || bytes.byteLength < 6 + expected) return;
+      const rgba = bytes.subarray(6, 6 + expected);
+      lastMirrorFrame = { w, h, rgba };
+      const firstFrame = !mirrorStreamActive;
+      mirrorStreamActive = true;
+      renderLiveTileWithCurrentGrade();
+      if (firstFrame) {
+        syncSettingsUi();
+        update3dStackVisuals();
+      }
+    };
+
+    ws.onclose = () => {
+      if (mirrorWs === ws) {
+        disconnectMirrorStream();
+      }
+    };
   }
 
   function disconnectPhotoStream() {
     photoWsUrl = "";
     photoStreamActive = false;
+    liveTileHasVideoFrame = false;
     photoGotKeyFrame = false;
     photoUseSoftDecode = false;
     photoDecoderCodec = "";
@@ -4667,60 +4877,97 @@
       canvas.height = 1;
       canvas.classList.add("hidden");
     }
+    const rawCanvas = $("preview-live-raw-canvas");
+    if (rawCanvas && !mirrorStreamActive) {
+      rawCanvas.classList.add("hidden");
+      rawCanvas.width = 1;
+      rawCanvas.height = 1;
+    }
     $("photo-app-shell")?.classList.remove("stream-live");
+    renderPreviewDom();
     syncSettingsUi();
     update3dStackVisuals();
   }
 
   function renderPhotoVideoFrame(frame) {
     try {
-      const canvas = $("photo-live-canvas");
-      if (document.hidden || !canvas) {
+      if (document.hidden) {
         return;
       }
       const vw = frame.displayWidth || frame.codedWidth || 0;
       const vh = frame.displayHeight || frame.codedHeight || 0;
-      if (vw > 0 && vh > 0 && (canvas.width !== vw || canvas.height !== vh)) {
-        canvas.width = vw;
-        canvas.height = vh;
-      }
+      const inPhotoView = S?.camera_mode === "photo";
 
-      if (photoGradeRenderer?.isDisposed?.()) {
-        photoGradeRenderer = null;
-      }
-      if (!photoUse2dFallback && !photoGradeRenderer) {
-        photoGradeRenderer = createWebGLGradeRenderer(canvas);
-        if (photoGradeRenderer && gradeCustomLutRgb17) {
-          photoGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+      if (inPhotoView) {
+        const canvas = $("photo-live-canvas");
+        if (!canvas) return;
+        if (vw > 0 && vh > 0 && (canvas.width !== vw || canvas.height !== vh)) {
+          canvas.width = vw;
+          canvas.height = vh;
         }
-        if (!photoGradeRenderer) {
-          photoUse2dFallback = true;
+        if (photoGradeRenderer?.isDisposed?.()) {
+          photoGradeRenderer = null;
         }
-      }
-
-      if (photoGradeRenderer) {
-        photoGradeRenderer.uploadFrame(frame);
-        photoGradeRenderer.render(ensureGradeObj(), {
-          forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
-          zebras: Boolean(photoZebrasEnabled),
-          splitEnabled: false,
-          splitX: 0.5,
-        });
-        gradeLastPhotoFrame = true;
-        if (proGradeOpen) {
-          drawGradeHistogram(canvas);
+        if (!photoUse2dFallback && !photoGradeRenderer) {
+          photoGradeRenderer = createWebGLGradeRenderer(canvas);
+          if (photoGradeRenderer && gradeCustomLutRgb17) {
+            photoGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+          }
+          if (!photoGradeRenderer) {
+            photoUse2dFallback = true;
+          }
         }
+        if (photoGradeRenderer) {
+          photoGradeRenderer.uploadFrame(frame);
+          photoGradeRenderer.render(ensureGradeObj(), {
+            forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+            zebras: Boolean(photoZebrasEnabled),
+            splitEnabled: false,
+            splitX: 0.5,
+          });
+          gradeLastPhotoFrame = true;
+          if (proGradeOpen) {
+            drawGradeHistogram(canvas);
+          }
+        } else {
+          const ctx = canvas.getContext("2d", { alpha: false });
+          if (ctx) {
+            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          }
+        }
+        canvas.classList.remove("hidden");
       } else {
-        const ctx = canvas.getContext("2d", { alpha: false });
-        if (ctx) {
-          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        // Videos Mode standalone camera: tile decoded WebCodecs frame directly inside #preview-tile with live WebGL2 grading!
+        const glCanvas = $("preview-grade-canvas");
+        const rawCanvas = $("preview-live-raw-canvas");
+        if (!glCanvas || vw <= 0 || vh <= 0) return;
+        const renderer = ensurePreviewGlReady(vw, vh);
+        if (renderer) {
+          renderer.uploadFrame(frame);
+          liveTileHasVideoFrame = true;
         }
+        if (rawCanvas && (is3dPhysicallyFanned() || rawCanvas.width <= 1)) {
+          if (rawCanvas.width !== vw || rawCanvas.height !== vh) {
+            rawCanvas.width = vw;
+            rawCanvas.height = vh;
+          }
+          const rctx = rawCanvas.getContext("2d", { alpha: false });
+          if (rctx) rctx.drawImage(frame, 0, 0, vw, vh);
+        }
+        const firstTileFrame = !photoStreamActive;
+        photoStreamActive = true;
+        renderLiveTileWithCurrentGrade();
+        if (firstTileFrame) {
+          syncSettingsUi();
+          update3dStackVisuals();
+        }
+        return;
       }
 
       if (!photoStreamActive) {
         photoStreamActive = true;
-        canvas.classList.remove("hidden");
         syncSettingsUi();
+        update3dStackVisuals();
       }
     } finally {
       try {
@@ -4866,8 +5113,26 @@
       const liveCanvas = $("photo-live-canvas");
       let res;
       if (photoStreamActive && liveCanvas && liveCanvas.width > 0 && liveCanvas.height > 0) {
+        // Re-render a clean graded frame without preview zebras or raw hold before snapshotting
+        const g = ensureGradeObj();
+        if (photoGradeRenderer && gradeLastPhotoFrame) {
+          photoGradeRenderer.render(g, {
+            forceRaw: false,
+            zebras: false,
+            splitEnabled: false,
+            splitX: 0.5,
+          });
+        }
         const isMirrored = (S?.capture_orientation || "").startsWith("flip");
         const pngBase64 = captureCanvasAsPngBase64(liveCanvas, isMirrored);
+        if (photoGradeRenderer && gradeLastPhotoFrame && (photoZebrasEnabled || (gradeHoldRaw && proGradeFloating))) {
+          photoGradeRenderer.render(g, {
+            forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
+            zebras: Boolean(photoZebrasEnabled),
+            splitEnabled: false,
+            splitX: 0.5,
+          });
+        }
         res = await invoke("save_captured_photo_png", { pngBase64 });
       } else {
         res = await invoke("capture_photo");
@@ -6257,10 +6522,13 @@
       listen("studio://session", (e) => applySessionState(e.payload)),
       listen("studio://log", (e) => appendLog(e.payload)),
       listen("studio://obs", (e) => {
+        if (boot) boot.obs_connected = Boolean(e.payload.connected);
         $("obs-dot").className = `dot ${e.payload.connected ? "mint" : ""}`;
         $("obs-status-text").textContent = e.payload.label;
         syncObsOutputButtons(Boolean(e.payload.connected));
+        syncGradeUi();
       }),
+      listen("studio://obs-sources", (e) => renderObsSources(e.payload || [])),
       listen("studio://phone-health", (e) => renderPhoneHealth(e.payload)),
       listen("studio://preview-customization", (e) => {
         if (e.payload) applyPreviewCustomization(e.payload, false);
@@ -6298,6 +6566,13 @@
           connectPhotoStream(e.payload.ws_url);
         } else {
           disconnectPhotoStream();
+        }
+      }),
+      listen("studio://mirror-stream", (e) => {
+        if (e.payload?.active && e.payload?.ws_url) {
+          connectMirrorStream(e.payload.ws_url);
+        } else {
+          disconnectMirrorStream();
         }
       }),
     ]);

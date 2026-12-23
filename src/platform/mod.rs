@@ -37,7 +37,7 @@ pub use windows::{
     install_host_dock_hook, is_host_minimized, is_window_valid, keep_docked_camera_above_host,
     launch_or_focus_obs, minimize_camera_window, post_wm_close,
     send_window_to_background_no_activate, tuck_camera_behind, undock_camera_window,
-    update_existing_shortcuts_icon, update_host_dock_lock, OwnedJobObject,
+    update_existing_shortcuts_icon, update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
 };
 
 #[cfg(not(windows))]
@@ -212,6 +212,25 @@ pub fn apply_oled_black_titlebar(_host_hwnd: isize) {}
 
 #[cfg(not(windows))]
 pub fn send_window_to_background_no_activate(_host_hwnd: isize) {}
+
+#[cfg(not(windows))]
+#[derive(Debug, Default)]
+pub struct WindowFrameGrabber;
+
+#[cfg(not(windows))]
+impl WindowFrameGrabber {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn grab_rgba_scaled(
+        &mut self,
+        _cam_hwnd: isize,
+        _max_width: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
+}
 
 pub fn parse_wh(size: &str) -> Option<(i32, i32)> {
     let trimmed = size.trim();

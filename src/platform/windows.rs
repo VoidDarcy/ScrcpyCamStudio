@@ -27,15 +27,14 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetClientRect,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE,
-    GWL_STYLE, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED,
+    CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetClientRect, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
+    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_EXITSIZEMOVE,
-    WM_MOUSEACTIVATE, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDPROC, WS_CAPTION, WS_CHILD,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
+    SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_WINDOWPOSCHANGED, WNDPROC,
+    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -438,53 +437,35 @@ pub fn align_docked_camera(
 
     if host_minimized || !show_on_top_of_host {
         let after = if host_minimized { HWND_BOTTOM } else { host };
-        let _ = unsafe { SetWindowPos(cam, after, tx, ty, tw, th, SWP_NOACTIVATE) };
-        return;
-    }
-
-    let prev_of_host = unsafe { GetWindow(host, GW_HWNDPREV) }.unwrap_or_default();
-    if prev_of_host == cam {
-        let mut cur = RECT::default();
-        let rect_matches = unsafe { GetWindowRect(cam, &mut cur) }.is_ok()
-            && (cur.left - tx).abs() <= 1
-            && (cur.top - ty).abs() <= 1
-            && ((cur.right - cur.left) - tw).abs() <= 1
-            && ((cur.bottom - cur.top) - th).abs() <= 1;
-        if !rect_matches {
-            let _ = unsafe {
-                SetWindowPos(
-                    cam,
-                    HWND::default(),
-                    tx,
-                    ty,
-                    tw,
-                    th,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-        }
-    } else {
-        let fg = unsafe { GetForegroundWindow() };
-        let studio_active = fg == host || fg == cam;
-        let insert_after = if studio_active {
-            HWND_TOP
-        } else if !prev_of_host.0.is_null() && unsafe { IsWindow(prev_of_host).as_bool() } {
-            prev_of_host
-        } else {
-            HWND_TOP
-        };
         let _ = unsafe {
             SetWindowPos(
                 cam,
-                insert_after,
-                tx,
-                ty,
-                tw,
-                th,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
         };
+        return;
     }
+
+    // Embedded/tiled Studio mode: keep the native scrcpy window unminimized at full
+    // resolution cleanly behind the Studio host window so OBS Window Capture grabs
+    // crisp native frames while Studio tiles the live graded stream inside #preview-tile.
+    let _ = (tx, ty, tw, th);
+    let _ = unsafe {
+        SetWindowPos(
+            cam,
+            host,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -585,35 +566,16 @@ unsafe extern "system" fn host_dock_wndproc(
             clear_host_dock_lock();
         } else if state.cam_hwnd != 0 && is_window_valid(state.cam_hwnd) {
             match msg {
-                WM_WINDOWPOSCHANGING => {
-                    if state.show && !is_host_minimized(host_raw) && lparam.0 != 0 {
-                        let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                        if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
-                            keep_docked_camera_above_host(
-                                state.cam_hwnd,
-                                wp.hwndInsertAfter.0 as isize,
-                            );
-                            if wp.hwndInsertAfter.0 as isize != state.cam_hwnd
-                                && wp.hwndInsertAfter != HWND_BOTTOM
-                                && wp.hwndInsertAfter != HWND_TOPMOST
-                            {
-                                wp.hwndInsertAfter = HWND(state.cam_hwnd as *mut _);
-                            }
-                        }
-                    }
-                }
                 WM_WINDOWPOSCHANGED => {
                     if lparam.0 != 0 {
                         let wp = &*(lparam.0 as *const WINDOWPOS);
-                        let moved_or_sized = (wp.flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0))
-                            != (SWP_NOMOVE.0 | SWP_NOSIZE.0);
                         let z_changed = (wp.flags.0 & SWP_NOZORDER.0) == 0;
-                        if moved_or_sized || z_changed {
+                        if z_changed {
                             align_from_dock_state(host_raw, state);
                         }
                     }
                 }
-                WM_EXITSIZEMOVE | WM_ACTIVATE | WM_MOUSEACTIVATE => {
+                WM_ACTIVATE => {
                     align_from_dock_state(host_raw, state);
                 }
                 _ => {}
@@ -1226,6 +1188,241 @@ pub fn capture_window_png(cam_hwnd: isize, out_path: &Path) -> Result<(u32, u32)
         .map_err(|e| format!("PNG encoder finish error: {e}"))?;
 
     Ok((w_u32, h_u32))
+}
+
+/// Reusable Win32 GDI/DWM client-area frame grabber for live in-UI mirroring
+/// of a background `scrcpy` window at ~30 fps without leaking GDI handles.
+pub struct WindowFrameGrabber {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    cap_w: i32,
+    cap_h: i32,
+    raw_bgra: Vec<u8>,
+}
+
+impl Default for WindowFrameGrabber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowFrameGrabber {
+    pub fn new() -> Self {
+        Self {
+            screen_dc: HDC::default(),
+            mem_dc: HDC::default(),
+            bmp: HBITMAP::default(),
+            old_obj: HGDIOBJ::default(),
+            cap_w: 0,
+            cap_h: 0,
+            raw_bgra: Vec::new(),
+        }
+    }
+
+    fn release_surface(&mut self) {
+        if !self.mem_dc.0.is_null() {
+            if !self.old_obj.0.is_null() {
+                unsafe {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                self.old_obj = HGDIOBJ::default();
+            }
+            if !self.bmp.0.is_null() {
+                let _ = unsafe { DeleteObject(HGDIOBJ(self.bmp.0)) };
+                self.bmp = HBITMAP::default();
+            }
+            let _ = unsafe { DeleteDC(self.mem_dc) };
+            self.mem_dc = HDC::default();
+        }
+        if !self.screen_dc.0.is_null() {
+            let _ = unsafe { ReleaseDC(HWND::default(), self.screen_dc) };
+            self.screen_dc = HDC::default();
+        }
+        self.cap_w = 0;
+        self.cap_h = 0;
+    }
+
+    fn ensure_surface(&mut self, width: i32, height: i32) -> bool {
+        if self.cap_w == width
+            && self.cap_h == height
+            && !self.mem_dc.0.is_null()
+            && !self.bmp.0.is_null()
+        {
+            return true;
+        }
+        self.release_surface();
+        let screen_dc = unsafe { GetDC(HWND::default()) };
+        if screen_dc.is_invalid() {
+            return false;
+        }
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_invalid() {
+            let _ = unsafe { ReleaseDC(HWND::default(), screen_dc) };
+            return false;
+        }
+        let bmp = unsafe { CreateCompatibleBitmap(screen_dc, width, height) };
+        if bmp.is_invalid() {
+            let _ = unsafe { DeleteDC(mem_dc) };
+            let _ = unsafe { ReleaseDC(HWND::default(), screen_dc) };
+            return false;
+        }
+        let old_obj = unsafe { SelectObject(mem_dc, bmp) };
+        let byte_len = match usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+        {
+            Some(n) => n,
+            None => {
+                unsafe {
+                    SelectObject(mem_dc, old_obj);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(HWND::default(), screen_dc);
+                }
+                return false;
+            }
+        };
+        self.screen_dc = screen_dc;
+        self.mem_dc = mem_dc;
+        self.bmp = bmp;
+        self.old_obj = old_obj;
+        self.cap_w = width;
+        self.cap_h = height;
+        self.raw_bgra.resize(byte_len, 0);
+        true
+    }
+
+    /// Captures the pure client area (no Windows title bar/borders) of `cam_hwnd`
+    /// via `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)` and downscales to
+    /// `<= max_width` pixels in opaque RGBA format for direct WebGL2 upload.
+    pub fn grab_rgba_scaled(
+        &mut self,
+        cam_hwnd: isize,
+        max_width: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+            return None;
+        }
+        let hwnd = HWND(cam_hwnd as *mut _);
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return None;
+        }
+        let mut cr = RECT::default();
+        if unsafe { GetClientRect(hwnd, &raw mut cr) }.is_err() {
+            return None;
+        }
+        let width = cr.right - cr.left;
+        let height = cr.bottom - cr.top;
+        if width < 64 || height < 64 || width > 8192 || height > 8192 {
+            return None;
+        }
+        if !self.ensure_surface(width, height) {
+            return None;
+        }
+
+        let printed = unsafe { PrintWindow(hwnd, self.mem_dc, PRINT_WINDOW_FLAGS(3)) }.as_bool();
+        if !printed {
+            return None;
+        }
+
+        let w_u32 = u32::try_from(width).ok()?;
+        let h_u32 = u32::try_from(height).ok()?;
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let lines = unsafe {
+            GetDIBits(
+                self.mem_dc,
+                self.bmp,
+                0,
+                h_u32,
+                Some(self.raw_bgra.as_mut_ptr().cast()),
+                &raw mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        if lines <= 0 {
+            return None;
+        }
+
+        // Skip completely blank startup frames before SDL draws its first camera frame
+        let has_signal = self
+            .raw_bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .step_by(37)
+            .any(|px| px[0] > 2 || px[1] > 2 || px[2] > 2);
+        if !has_signal {
+            return None;
+        }
+
+        let cap_max = max_width.max(160);
+        let (dst_w, dst_h) = if w_u32 > cap_max {
+            let dw = cap_max;
+            let dh = (((u64::from(h_u32) * u64::from(dw)) / u64::from(w_u32)) as u32).max(2);
+            (dw, dh)
+        } else {
+            (w_u32, h_u32)
+        };
+
+        let src_w_us = w_u32 as usize;
+        let src_h_us = h_u32 as usize;
+        let dst_w_us = dst_w as usize;
+        let dst_h_us = dst_h as usize;
+        let mut out = vec![0u8; dst_w_us * dst_h_us * 4];
+
+        if dst_w == w_u32 && dst_h == h_u32 {
+            for (src, dst) in self
+                .raw_bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        } else {
+            for dy in 0..dst_h_us {
+                let sy = (dy * src_h_us) / dst_h_us;
+                let src_row = sy * src_w_us;
+                let dst_row = dy * dst_w_us;
+                for dx in 0..dst_w_us {
+                    let sx = (dx * src_w_us) / dst_w_us;
+                    let si = (src_row + sx) * 4;
+                    let di = (dst_row + dx) * 4;
+                    out[di] = self.raw_bgra[si + 2];
+                    out[di + 1] = self.raw_bgra[si + 1];
+                    out[di + 2] = self.raw_bgra[si];
+                    out[di + 3] = 255;
+                }
+            }
+        }
+
+        Some((dst_w, dst_h, out))
+    }
+}
+
+impl Drop for WindowFrameGrabber {
+    fn drop(&mut self) {
+        self.release_surface();
+    }
 }
 
 fn read_window_text(hwnd: HWND) -> String {

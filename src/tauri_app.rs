@@ -12,6 +12,7 @@ use crate::platform;
 use crate::process_controller::{self, ScrcpyManager, SessionEvent};
 use crate::scrcpy_downloader::{self, DownloadProgress};
 use crate::storage;
+use crate::window_mirror::{WindowMirrorEvent, WindowMirrorManager};
 use crate::wireless_adb;
 use base64::Engine as _;
 use chrono::Local;
@@ -59,6 +60,7 @@ pub struct BootstrapPayload {
     pub photos: Vec<PhotoFileItem>,
     pub launched_without_obs: bool,
     pub photo_stream_ws_url: String,
+    pub mirror_stream_ws_url: String,
     pub command_preview: BuiltCommand,
     pub has_pending_heavy_changes: bool,
     pub output_preview: String,
@@ -199,6 +201,7 @@ pub struct InnerState {
     pub is_recording: bool,
     pub launched_without_obs: bool,
     pub photo_stream_ws_url: String,
+    pub mirror_stream_ws_url: String,
     pub session_status_text: String,
     pub session_started_at: Option<Instant>,
     pub obs_connected: bool,
@@ -206,6 +209,7 @@ pub struct InnerState {
     pub obs_sources: Vec<String>,
     pub obs_source_w: i32,
     pub obs_source_h: i32,
+    pub last_obs_autoconnect_at: Option<Instant>,
     pub stage_rect: Option<(i32, i32, i32, i32)>,
     pub stage_visible: bool,
     pub show_setup: bool,
@@ -224,6 +228,7 @@ pub struct BackendState {
     pub inner: Arc<Mutex<InnerState>>,
     pub scrcpy_mgr: ScrcpyManager,
     pub photo_stream_mgr: PhotoStreamManager,
+    pub window_mirror_mgr: WindowMirrorManager,
     pub obs_ws: ObsWsClient,
     pub dl_tx: mpsc::UnboundedSender<DownloadProgress>,
     pub dock_notify: Arc<Notify>,
@@ -296,6 +301,7 @@ impl InnerState {
             is_recording: false,
             launched_without_obs: false,
             photo_stream_ws_url: String::new(),
+            mirror_stream_ws_url: String::new(),
             session_status_text: "Ready".to_string(),
             session_started_at: None,
             obs_connected: false,
@@ -307,6 +313,7 @@ impl InnerState {
             ],
             obs_source_w: 1920,
             obs_source_h: 1200,
+            last_obs_autoconnect_at: None,
             stage_rect: None,
             stage_visible: true,
             show_setup,
@@ -452,6 +459,7 @@ impl InnerState {
             photos: self.photos.clone(),
             launched_without_obs: self.launched_without_obs,
             photo_stream_ws_url: self.photo_stream_ws_url.clone(),
+            mirror_stream_ws_url: self.mirror_stream_ws_url.clone(),
             command_preview,
             has_pending_heavy_changes,
             output_preview,
@@ -1077,6 +1085,153 @@ async fn sync_dock_now(app: &AppHandle, state: &BackendState) {
     }
 }
 
+async fn connect_and_sync_obs(app: &AppHandle, state: &BackendState) -> (bool, Vec<String>) {
+    let ok = state.obs_ws.connect_auto().await;
+    let sources = if ok {
+        state.obs_ws.get_video_input_names().await
+    } else {
+        Vec::new()
+    };
+
+    let (win_title, cur_target, has_match) = {
+        let g = state.inner.lock().await;
+        let target = g.settings.obs_target_source.clone();
+        let matched = sources
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(target.trim()));
+        (g.settings.window_title.clone(), target, matched)
+    };
+
+    let auto_matched = if ok && !has_match {
+        state
+            .obs_ws
+            .find_scrcpy_window_capture_source(&win_title)
+            .await
+    } else {
+        None
+    };
+
+    let target_for_dims = auto_matched.as_deref().unwrap_or(&cur_target).to_string();
+    let (sw, sh) = if ok && !target_for_dims.trim().is_empty() {
+        state.obs_ws.get_source_dimensions(&target_for_dims).await
+    } else {
+        (1920, 1200)
+    };
+
+    let (settings_for_sync, out_sources, matched_log) = {
+        let mut g = state.inner.lock().await;
+        g.obs_connected = ok;
+        g.obs_status_label = if ok {
+            "OBS Live".to_string()
+        } else {
+            "OBS Offline".to_string()
+        };
+        if !sources.is_empty() {
+            g.obs_sources = sources.clone();
+        }
+        g.obs_source_w = sw;
+        g.obs_source_h = sh;
+        let mut mlog = None;
+        if let Some(ref matched) = auto_matched {
+            g.settings.obs_target_source = matched.clone();
+            g.save_config_quiet();
+            mlog = Some(g.push_log("info", format!("Auto-matched OBS camera source: {matched}")));
+            let _ = app.emit("studio://settings-sync", &g.settings);
+        }
+        let _ = app.emit(
+            "studio://obs",
+            &ObsStatePayload {
+                connected: g.obs_connected,
+                label: g.obs_status_label.clone(),
+            },
+        );
+        let _ = app.emit("studio://obs-sources", &g.obs_sources);
+        let _ = app.emit(
+            "studio://binaries",
+            &BinariesPayload {
+                binaries: g.binaries.clone(),
+                tools_status_label: g.tools_status_label(),
+            },
+        );
+        (g.settings.clone(), g.obs_sources.clone(), mlog)
+    };
+    if let Some(entry) = matched_log {
+        let _ = app.emit("studio://log", &entry);
+    }
+
+    if ok {
+        let _ = commands::sync_obs_pro_grade_inner(Some(app), state, &settings_for_sync).await;
+        let b = settings_for_sync.obs_color_brightness;
+        let c = settings_for_sync.obs_color_contrast;
+        let s_sat = settings_for_sync.obs_color_saturation;
+        let color_en = b.abs() > 0.005 || c.abs() > 0.005 || s_sat.abs() > 0.005;
+        if color_en {
+            let _ = state
+                .obs_ws
+                .ensure_and_set_filter(
+                    &settings_for_sync.obs_target_source,
+                    "ScrcpyStudio Color",
+                    "color_filter",
+                    json!({ "brightness": b, "contrast": c, "saturation": s_sat }),
+                    true,
+                )
+                .await;
+        }
+        let crop = ObsCropMath::compute_crop(
+            sw,
+            sh,
+            settings_for_sync.live_zoom,
+            settings_for_sync.live_pan_x,
+            settings_for_sync.live_pan_y,
+            settings_for_sync.live_crop_left,
+            settings_for_sync.live_crop_right,
+            settings_for_sync.live_crop_top,
+            settings_for_sync.live_crop_bottom,
+        );
+        let crop_en = crop.left > 0 || crop.right > 0 || crop.top > 0 || crop.bottom > 0;
+        if crop_en {
+            let _ = state
+                .obs_ws
+                .ensure_and_set_filter(
+                    &settings_for_sync.obs_target_source,
+                    "ScrcpyStudio Crop",
+                    "crop_filter",
+                    json!({
+                        "left": crop.left,
+                        "right": crop.right,
+                        "top": crop.top,
+                        "bottom": crop.bottom,
+                    }),
+                    true,
+                )
+                .await;
+        }
+    }
+
+    (ok, out_sources)
+}
+
+fn spawn_obs_autoconnect_retry(app: AppHandle, state: BackendState) {
+    tauri::async_runtime::spawn(async move {
+        for attempt in 0..8 {
+            if state.obs_ws.is_connected() {
+                let settings = { state.inner.lock().await.settings.clone() };
+                let _ = commands::sync_obs_pro_grade_inner(Some(&app), &state, &settings).await;
+                return;
+            }
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            let (ok, _) = connect_and_sync_obs(&app, &state).await;
+            if ok {
+                return;
+            }
+        }
+    });
+}
+
 async fn apply_devices_update(
     app: &AppHandle,
     state: &BackendState,
@@ -1609,19 +1764,24 @@ mod commands {
         if skip_obs {
             s.auto_open_obs = false;
         }
-        let use_photo_stream = s.camera_mode == CameraMode::Photo && without_obs;
+        let use_photo_stream = without_obs
+            && (s.camera_mode == CameraMode::Photo
+                || (!s.record_enabled && !s.audio_enabled && !s.no_playback));
         let start_res = if use_photo_stream {
             platform::clear_host_dock_lock();
+            state.window_mirror_mgr.stop().await;
             state.scrcpy_mgr.stop().await;
             state.photo_stream_mgr.start(s, b, cams).await.map(|_| ())
         } else {
             state.photo_stream_mgr.stop().await;
+            state.window_mirror_mgr.stop().await;
             state.scrcpy_mgr.start(s, b, rec_dir, cams, skip_obs).await
         };
         if let Err(err) = start_res {
             let mut g = state.inner.lock().await;
             g.launched_without_obs = false;
             g.photo_stream_ws_url.clear();
+            g.mirror_stream_ws_url.clear();
             g.session_status_text = "Ready".to_string();
             g.live_applied_settings = None;
             let entry = g.push_log("error", err.clone());
@@ -1635,6 +1795,7 @@ mod commands {
     #[tauri::command]
     pub async fn stop_session(state: tauri::State<'_, BackendState>) -> Result<(), String> {
         platform::clear_host_dock_lock();
+        state.window_mirror_mgr.stop().await;
         state.photo_stream_mgr.stop().await;
         state.scrcpy_mgr.stop().await;
         Ok(())
@@ -1651,6 +1812,7 @@ mod commands {
             g.launched_without_obs || g.settings.camera_mode == CameraMode::Photo
         };
         platform::clear_host_dock_lock();
+        state.window_mirror_mgr.stop().await;
         state.photo_stream_mgr.stop().await;
         state.scrcpy_mgr.stop().await;
         start_session(app, state, was_without_obs).await
@@ -1706,6 +1868,12 @@ mod commands {
                 }
                 let entry = g.push_log("success", msg.clone());
                 let _ = app.emit("studio://log", &entry);
+                let switch_photo_to_scrcpy = g.is_running && !g.photo_stream_ws_url.is_empty();
+                drop(g);
+                if switch_photo_to_scrcpy {
+                    let _ = apply_live_changes(app.clone(), state.clone()).await;
+                }
+                spawn_obs_autoconnect_retry(app.clone(), state.inner().clone());
                 Ok(msg)
             }
             Err(err) => {
@@ -1783,43 +1951,8 @@ mod commands {
         app: AppHandle,
         state: tauri::State<'_, BackendState>,
     ) -> Result<Vec<String>, String> {
-        let ok = state.obs_ws.connect_auto().await;
-        let sources = if ok {
-            state.obs_ws.get_video_input_names().await
-        } else {
-            Vec::new()
-        };
-        let mut g = state.inner.lock().await;
-        g.obs_connected = ok;
-        g.obs_status_label = if ok {
-            "OBS Live".to_string()
-        } else {
-            "OBS Offline".to_string()
-        };
-        if !sources.is_empty() {
-            g.obs_sources = sources.clone();
-        }
-        let _ = app.emit(
-            "studio://obs",
-            &ObsStatePayload {
-                connected: g.obs_connected,
-                label: g.obs_status_label.clone(),
-            },
-        );
-        let _ = app.emit(
-            "studio://binaries",
-            &BinariesPayload {
-                binaries: g.binaries.clone(),
-                tools_status_label: g.tools_status_label(),
-            },
-        );
-        let settings_for_lut = g.settings.clone();
-        let out_sources = g.obs_sources.clone();
-        drop(g);
-        if ok && settings_for_lut.color_grade.is_active() {
-            let _ = sync_obs_pro_grade_inner(state.inner(), &settings_for_lut).await;
-        }
-        Ok(out_sources)
+        let (_ok, sources) = connect_and_sync_obs(&app, state.inner()).await;
+        Ok(sources)
     }
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1942,16 +2075,42 @@ mod commands {
         Some(arc)
     }
 
-    async fn sync_obs_pro_grade_inner(
+    pub(super) async fn sync_obs_pro_grade_inner(
+        app: Option<&AppHandle>,
         state: &BackendState,
         settings: &StudioSettings,
     ) -> Result<(Option<String>, bool), String> {
+        let mut effective_source = settings.obs_target_source.clone();
+        if state.obs_ws.is_connected() {
+            let known_match = {
+                let g = state.inner.lock().await;
+                g.obs_sources
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(effective_source.trim()))
+            };
+            if !known_match {
+                if let Some(matched) = state
+                    .obs_ws
+                    .find_scrcpy_window_capture_source(&settings.window_title)
+                    .await
+                {
+                    effective_source = matched.clone();
+                    let mut g = state.inner.lock().await;
+                    g.settings.obs_target_source = matched.clone();
+                    g.save_config_quiet();
+                    if let Some(h) = app {
+                        let _ = h.emit("studio://settings-sync", &g.settings);
+                    }
+                }
+            }
+        }
+
         if !settings.color_grade.is_active() {
             if state.obs_ws.is_connected() {
                 let resp = state
                     .obs_ws
                     .ensure_and_set_filter(
-                        &settings.obs_target_source,
+                        &effective_source,
                         "ScrcpyStudio Pro LUT",
                         "clut_filter",
                         json!({ "clut_amount": 1.0 }),
@@ -1999,7 +2158,7 @@ mod commands {
             let resp = state
                 .obs_ws
                 .ensure_and_set_filter(
-                    &settings.obs_target_source,
+                    &effective_source,
                     "ScrcpyStudio Pro LUT",
                     "clut_filter",
                     json!({
@@ -2009,6 +2168,20 @@ mod commands {
                     true,
                 )
                 .await;
+            if !resp.ok {
+                let msg = format!(
+                    "[obs] Pro LUT filter failed on '{effective_source}': {}",
+                    if resp.comment.is_empty() {
+                        "target OBS source not found".to_string()
+                    } else {
+                        resp.comment
+                    }
+                );
+                let entry = state.inner.lock().await.push_log("warn", msg);
+                if let Some(h) = app {
+                    let _ = h.emit("studio://log", &entry);
+                }
+            }
             resp.ok
         } else {
             false
@@ -2019,15 +2192,33 @@ mod commands {
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     #[tauri::command]
     pub async fn obs_apply_pro_grade(
+        app: AppHandle,
         state: tauri::State<'_, BackendState>,
         settings: StudioSettings,
     ) -> Result<ProGradeSyncPayload, String> {
-        {
+        let try_autoconnect = {
             let mut g = state.inner.lock().await;
             g.settings = settings.clone();
+            if !state.obs_ws.is_connected() && g.tour_dir.is_none() {
+                let due = g
+                    .last_obs_autoconnect_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+                if due {
+                    g.last_obs_autoconnect_at = Some(Instant::now());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if try_autoconnect {
+            let _ = connect_and_sync_obs(&app, state.inner()).await;
         }
+        let latest_settings = { state.inner.lock().await.settings.clone() };
         let (active_lut_path, obs_synced) =
-            sync_obs_pro_grade_inner(state.inner(), &settings).await?;
+            sync_obs_pro_grade_inner(Some(&app), state.inner(), &latest_settings).await?;
         Ok(ProGradeSyncPayload {
             active_lut_path,
             obs_synced,
@@ -2166,7 +2357,7 @@ mod commands {
             );
         }
 
-        let (lut_opt, _) = sync_obs_pro_grade_inner(state.inner(), &settings).await?;
+        let (lut_opt, _) = sync_obs_pro_grade_inner(Some(&app), state.inner(), &settings).await?;
         let lut_path =
             lut_opt.ok_or_else(|| "Could not generate active color grade LUT.".to_string())?;
 
@@ -3226,11 +3417,13 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
     let is_tour_mode = tour_dir.is_some();
     let (sess_tx, mut sess_rx) = mpsc::unbounded_channel::<SessionEvent>();
     let (photo_tx, mut photo_rx) = mpsc::unbounded_channel::<PhotoStreamEvent>();
+    let (mirror_tx, mut mirror_rx) = mpsc::unbounded_channel::<WindowMirrorEvent>();
     let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<ObsEvent>();
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<DownloadProgress>();
 
     let scrcpy_mgr = ScrcpyManager::new(sess_tx);
     let photo_stream_mgr = PhotoStreamManager::new(photo_tx);
+    let window_mirror_mgr = WindowMirrorManager::new(mirror_tx);
     let obs_ws = ObsWsClient::new(obs_tx);
     let dock_notify = Arc::new(Notify::new());
     let initial_state = InnerState::new(tour_dir);
@@ -3240,6 +3433,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
         inner,
         scrcpy_mgr,
         photo_stream_mgr,
+        window_mirror_mgr,
         obs_ws,
         dl_tx,
         dock_notify,
@@ -3328,14 +3522,27 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                                     has_pending_heavy_changes: g.has_pending_heavy_changes,
                                 }
                             };
+                            if !running {
+                                st_sess.window_mirror_mgr.stop().await;
+                            }
                             let _ = h_sess.emit("studio://session", &payload);
                         }
-                        SessionEvent::CameraWindowDetected(Some(_)) => {
+                        SessionEvent::CameraWindowDetected(Some(info)) => {
                             sync_dock_now(&h_sess, &st_sess).await;
                             st_sess.dock_notify.notify_one();
+                            let h_hwnd = host_hwnd_from_app(&h_sess);
+                            let _ = st_sess.window_mirror_mgr.start(info.handle, h_hwnd).await;
+                            let want_obs_sync = {
+                                let g = st_sess.inner.lock().await;
+                                !g.launched_without_obs || g.obs_connected
+                            };
+                            if want_obs_sync {
+                                spawn_obs_autoconnect_retry(h_sess.clone(), st_sess.clone());
+                            }
                         }
                         SessionEvent::CameraWindowDetected(None) => {
                             platform::clear_host_dock_lock();
+                            st_sess.window_mirror_mgr.stop().await;
                         }
                         SessionEvent::RecordingFinished(_) => {
                             let dir = st_sess.inner.lock().await.effective_record_dir();
@@ -3378,7 +3585,11 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                                     g.has_pending_heavy_changes = false;
                                 }
                                 g.session_status_text = if running {
-                                    "Photo Live".to_string()
+                                    if g.settings.camera_mode == CameraMode::Photo {
+                                        "Photo Live".to_string()
+                                    } else {
+                                        "Live".to_string()
+                                    }
                                 } else {
                                     "Ready".to_string()
                                 };
@@ -3398,6 +3609,29 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                                 },
                             );
                             let _ = h_photo.emit("studio://session", &sess_payload);
+                        }
+                    }
+                }
+            });
+
+            let st_mirror = backend_setup.clone();
+            let h_mirror = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(ev) = mirror_rx.recv().await {
+                    match ev {
+                        WindowMirrorEvent::StateChanged { active, ws_url } => {
+                            {
+                                let mut g = st_mirror.inner.lock().await;
+                                g.mirror_stream_ws_url = if active {
+                                    ws_url.clone()
+                                } else {
+                                    String::new()
+                                };
+                            }
+                            let _ = h_mirror.emit(
+                                "studio://mirror-stream",
+                                &PhotoStreamPayload { active, ws_url },
+                            );
                         }
                     }
                 }
@@ -3479,6 +3713,15 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     let _ = h_media.emit("studio://recordings", &recs);
                     let _ = h_media.emit("studio://photos", &phs);
                 });
+
+                // Silently connect to OBS WebSocket on startup if OBS Studio is already running
+                if !is_tour_mode {
+                    let st_obs_boot = st_boot.clone();
+                    let h_obs_boot = h_boot.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = connect_and_sync_obs(&h_obs_boot, &st_obs_boot).await;
+                    });
+                }
 
                 // Load optional legacy mascot off-thread after first paint
                 let st_mascot = st_boot.clone();
@@ -3609,6 +3852,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     platform::clear_host_dock_lock();
                     tauri::async_runtime::block_on(async {
                         st.inner.lock().await.save_config_quiet();
+                        st.window_mirror_mgr.stop().await;
                         st.photo_stream_mgr.stop().await;
                         st.scrcpy_mgr.stop().await;
                         st.obs_ws.disconnect().await;
