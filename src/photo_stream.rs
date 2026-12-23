@@ -225,8 +225,22 @@ fn strip_flip_from_orientation(val: &str) -> String {
     }
 }
 
+/// Computes the exact `/proc/self/cmdline` byte length of `app_process / com.genymobile.scrcpy.Server <args...>`.
+/// Samsung Exynos media HALs (e.g. Galaxy M12/A12/A13/M13) copy `/proc/self/cmdline` into a
+/// fixed 256-byte stack buffer and abort with `stack corruption detected (-fstack-protector)`
+/// if the command line exceeds ~255 bytes.
+pub fn estimate_server_cmdline_bytes(server_args: &[String]) -> usize {
+    let prefix = "app_process / com.genymobile.scrcpy.Server";
+    let mut len = prefix.len();
+    for a in server_args {
+        len = len.saturating_add(1).saturating_add(a.len());
+    }
+    len
+}
+
 /// Translates `StudioSettings` + probed camera table into exact `com.genymobile.scrcpy.Server`
-/// arguments (`key=value`, raw H.264 Annex-B over `tunnel_forward=true`).
+/// arguments (`key=value`, raw H.264 Annex-B over `tunnel_forward=true`), keeping the on-device
+/// `app_process` command line strictly under Samsung's 256-byte `/proc/self/cmdline` limit.
 pub fn build_server_args(
     s: &StudioSettings,
     scrcpy_version: &str,
@@ -256,34 +270,33 @@ pub fn build_server_args(
         scrcpy_version.trim()
     };
 
+    // Omit redundant scrcpy-server defaults (`log_level=info`, `video_codec=h264`, `cleanup=false`)
+    // so `/proc/self/cmdline` stays well below 256 bytes on Samsung Exynos devices.
     let mut args = vec![
         ver.to_string(),
         format!("scid={scid}"),
-        "log_level=info".to_string(),
         "video_source=camera".to_string(),
-        "video_codec=h264".to_string(),
     ];
 
-    let bps = u64::try_from(photo_s.video_bitrate_mbps.clamp(2, 120)).unwrap_or(16) * 1_000_000;
-    args.push(format!("video_bit_rate={bps}"));
+    if photo_s.video_bitrate_mbps > 0 && photo_s.video_bitrate_mbps != 8 {
+        let bps = u64::try_from(photo_s.video_bitrate_mbps.clamp(2, 120)).unwrap_or(16) * 1_000_000;
+        args.push(format!("video_bit_rate={bps}"));
+    }
 
     if !photo_s.video_encoder.trim().is_empty() {
         args.push(format!("video_encoder={}", photo_s.video_encoder.trim()));
     }
 
-    let mut codec_opts = vec!["i-frame-interval=1".to_string(), "profile=8".to_string()];
-    for opt in photo_s
+    let custom_opts: Vec<String> = photo_s
         .video_codec_options
         .split(',')
         .map(str::trim)
         .filter(|x| !x.is_empty())
-    {
-        let lower = opt.to_lowercase();
-        if !lower.starts_with("i-frame-interval=") && !lower.starts_with("profile=") {
-            codec_opts.push(opt.to_string());
-        }
+        .map(ToString::to_string)
+        .collect();
+    if !custom_opts.is_empty() {
+        args.push(format!("video_codec_options={}", custom_opts.join(",")));
     }
-    args.push(format!("video_codec_options={}", codec_opts.join(",")));
 
     for flag in &built.args {
         if let Some(v) = flag.strip_prefix("--camera-id=") {
@@ -315,8 +328,16 @@ pub fn build_server_args(
     args.push("audio=false".to_string());
     args.push("control=false".to_string());
     args.push("tunnel_forward=true".to_string());
-    args.push("cleanup=false".to_string());
     args.push("raw_stream=true".to_string());
+
+    // Hard safety cap: keep `/proc/self/cmdline` <= 240 bytes by shedding optional flags first
+    const MAX_SAMSUNG_SAFE_CMDLINE: usize = 240;
+    if estimate_server_cmdline_bytes(&args) > MAX_SAMSUNG_SAFE_CMDLINE {
+        args.retain(|a| !a.starts_with("video_codec_options="));
+    }
+    if estimate_server_cmdline_bytes(&args) > MAX_SAMSUNG_SAFE_CMDLINE {
+        args.retain(|a| !a.starts_with("video_bit_rate="));
+    }
 
     (args, built.warnings)
 }
@@ -478,15 +499,43 @@ impl PhotoStreamManager {
                     ),
                 });
                 let fallback = command_builder::build_safe_fallback_settings(&settings, cams_opt);
-                self.spawn_and_connect(
-                    &adb_path,
-                    &device_args,
-                    &fallback,
-                    &binaries,
-                    cams_opt,
-                    true,
-                )
-                .await?
+                match self
+                    .spawn_and_connect(
+                        &adb_path,
+                        &device_args,
+                        &fallback,
+                        &binaries,
+                        cams_opt,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(connected) => connected,
+                    Err(second_err) => {
+                        // Stage 3: Some Samsung Exynos / MediaTek hardware H.264 encoders crash
+                        // with SIGABRT (-fstack-protector) on Camera2 input surfaces. Retry once
+                        // using Android's universal software AVC encoder (`c2.android.avc.encoder`).
+                        let _ = self.events.send(PhotoStreamEvent::Log {
+                            level: "warn".to_string(),
+                            message: format!(
+                                "Safe camera fallback failed ({second_err}); retrying with Android universal software H.264 encoder (c2.android.avc.encoder)..."
+                            ),
+                        });
+                        let mut sw_fallback = fallback;
+                        sw_fallback.video_encoder = "c2.android.avc.encoder".to_string();
+                        sw_fallback.video_bitrate_mbps = 0;
+                        sw_fallback.video_codec_options.clear();
+                        self.spawn_and_connect(
+                            &adb_path,
+                            &device_args,
+                            &sw_fallback,
+                            &binaries,
+                            cams_opt,
+                            true,
+                        )
+                        .await?
+                    }
+                }
             }
         };
 
@@ -955,8 +1004,6 @@ mod tests {
         assert_eq!(args[0], "5.1");
         assert!(args.contains(&"scid=01020304".to_string()));
         assert!(args.contains(&"video_source=camera".to_string()));
-        assert!(args.contains(&"video_codec=h264".to_string()));
-        assert!(args.contains(&"video_bit_rate=20000000".to_string()));
         assert!(args.contains(&"camera_torch=true".to_string()));
         assert!(args.contains(&"capture_orientation=90".to_string()));
         assert!(!args.iter().any(|a| a.contains("flip")));
@@ -964,6 +1011,40 @@ mod tests {
         assert!(args.contains(&"raw_stream=true".to_string()));
         assert!(args.contains(&"audio=false".to_string()));
         assert!(args.contains(&"control=false".to_string()));
+        assert!(
+            estimate_server_cmdline_bytes(&args) <= 240,
+            "server cmdline {} bytes exceeds Samsung 256B safety cap",
+            estimate_server_cmdline_bytes(&args)
+        );
+    }
+
+    #[test]
+    fn build_server_args_stays_under_samsung_256_byte_cmdline_limit() {
+        let default_s = StudioSettings::default();
+        let (args, _) = build_server_args(&default_s, "3.3.1", "10203041", 3, None);
+        assert!(
+            estimate_server_cmdline_bytes(&args) <= 220,
+            "default server cmdline too long: {} bytes",
+            estimate_server_cmdline_bytes(&args)
+        );
+
+        let safe = command_builder::build_safe_fallback_settings(&default_s, None);
+        let (safe_args, _) = build_server_args(&safe, "3.3.1", "10203042", 3, None);
+        assert!(
+            estimate_server_cmdline_bytes(&safe_args) <= 190,
+            "safe fallback server cmdline too long: {} bytes",
+            estimate_server_cmdline_bytes(&safe_args)
+        );
+
+        let mut sw = safe;
+        sw.video_encoder = "c2.android.avc.encoder".to_string();
+        let (sw_args, _) = build_server_args(&sw, "5.2", "10203043", 5, None);
+        assert!(sw_args.contains(&"video_encoder=c2.android.avc.encoder".to_string()));
+        assert!(
+            estimate_server_cmdline_bytes(&sw_args) <= 225,
+            "software encoder fallback cmdline too long: {} bytes",
+            estimate_server_cmdline_bytes(&sw_args)
+        );
     }
 
     #[test]

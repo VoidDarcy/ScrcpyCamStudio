@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod app_updater;
 pub mod binary_finder;
 pub mod color_grade;
 pub mod command_builder;

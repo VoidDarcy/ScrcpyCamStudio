@@ -59,6 +59,12 @@ pub fn preview_dir() -> PathBuf {
     dir
 }
 
+pub fn updates_dir() -> PathBuf {
+    let dir = app_data_root().join("updates");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn custom_preview_svg_file() -> PathBuf {
     preview_dir().join("custom_preview.svg")
 }

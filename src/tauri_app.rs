@@ -1,3 +1,4 @@
+use crate::app_updater::{self, AppUpdateInfo, AppUpdateProgress};
 use crate::binary_finder;
 use crate::color_grade::{self, CubeLut3D};
 use crate::command_builder::{self, BuiltCommand};
@@ -78,14 +79,6 @@ pub struct BootstrapPayload {
 pub struct ObsOutputStatusPayload {
     pub virtual_cam: bool,
     pub recording: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct AppUpdatePayload {
-    pub current_version: String,
-    pub latest_version: String,
-    pub has_update: bool,
-    pub release_url: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -540,21 +533,7 @@ fn sanitize_hex_bg(raw: &str) -> String {
 }
 
 pub fn is_newer_semver(current: &str, latest: &str) -> bool {
-    let parse_parts = |s: &str| -> (u32, u32, u32) {
-        let clean = s
-            .trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V')
-            .split('-')
-            .next()
-            .unwrap_or("");
-        let mut it = clean.split('.');
-        let major = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        let minor = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        let patch = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        (major, minor, patch)
-    };
-    parse_parts(latest) > parse_parts(current)
+    app_updater::is_newer_semver(current, latest)
 }
 
 fn capture_device_profile(s: &StudioSettings) -> DeviceProfile {
@@ -1771,7 +1750,25 @@ mod commands {
             platform::clear_host_dock_lock();
             state.window_mirror_mgr.stop().await;
             state.scrcpy_mgr.stop().await;
-            state.photo_stream_mgr.start(s, b, cams).await.map(|_| ())
+            match state
+                .photo_stream_mgr
+                .start(s.clone(), b.clone(), cams.clone())
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(photo_err) if s.camera_mode != CameraMode::Photo => {
+                    let entry = state.inner.lock().await.push_log(
+                        "warn",
+                        format!(
+                            "Direct WebCodecs stream failed ({photo_err}); falling back to native scrcpy tiled mirror..."
+                        ),
+                    );
+                    let _ = app.emit("studio://log", &entry);
+                    let safe_s = command_builder::build_safe_fallback_settings(&s, Some(&cams));
+                    state.scrcpy_mgr.start(safe_s, b, rec_dir, cams, true).await
+                }
+                Err(photo_err) => Err(photo_err),
+            }
         } else {
             state.photo_stream_mgr.stop().await;
             state.window_mirror_mgr.stop().await;
@@ -3045,55 +3042,47 @@ mod commands {
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     #[tauri::command]
-    pub async fn check_app_update() -> Result<AppUpdatePayload, String> {
-        const CURRENT: &str = env!("CARGO_PKG_VERSION");
-        const API_URL: &str =
-            "https://api.github.com/repos/VoidDarcy/ScrcpyCamStudio/releases/latest";
-        const FALLBACK_URL: &str = "https://github.com/VoidDarcy/ScrcpyCamStudio/releases";
-        let none_payload = || AppUpdatePayload {
-            current_version: CURRENT.to_string(),
-            latest_version: CURRENT.to_string(),
-            has_update: false,
-            release_url: FALLBACK_URL.to_string(),
-        };
+    pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
+        Ok(app_updater::check_latest_update().await)
+    }
 
-        let Ok(client) = reqwest::Client::builder()
-            .https_only(true)
-            .user_agent(format!("ScrcpyCamStudio/{CURRENT}"))
-            .timeout(Duration::from_secs(8))
-            .build()
-        else {
-            return Ok(none_payload());
-        };
-
-        let Ok(resp) = client.get(API_URL).send().await else {
-            return Ok(none_payload());
-        };
-        if !resp.status().is_success() {
-            return Ok(none_payload());
-        }
-        let Ok(json_val) = resp.json::<serde_json::Value>().await else {
-            return Ok(none_payload());
-        };
-        let tag = json_val
-            .get("tag_name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(CURRENT);
-        let raw_url = json_val
-            .get("html_url")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(FALLBACK_URL);
-        let safe_url = if raw_url.starts_with("https://github.com/VoidDarcy/ScrcpyCamStudio/") {
-            raw_url.to_string()
-        } else {
-            FALLBACK_URL.to_string()
-        };
-        Ok(AppUpdatePayload {
-            current_version: CURRENT.to_string(),
-            latest_version: tag.trim_start_matches(['v', 'V']).to_string(),
-            has_update: is_newer_semver(CURRENT, tag),
-            release_url: safe_url,
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn install_app_update(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+    ) -> Result<(), String> {
+        let app_prog = app.clone();
+        let (staged_path, is_setup_asset) = app_updater::download_and_stage_update(move |prog| {
+            let _ = app_prog.emit("studio://app-update-progress", &prog);
         })
+        .await?;
+
+        let _ = app.emit(
+            "studio://app-update-progress",
+            &AppUpdateProgress {
+                stage: "Installing update & restarting...".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+                percent: 100,
+            },
+        );
+
+        platform::clear_host_dock_lock();
+        state.inner.lock().await.save_config_quiet();
+        state.window_mirror_mgr.stop().await;
+        state.photo_stream_mgr.stop().await;
+        state.scrcpy_mgr.stop().await;
+        state.obs_ws.disconnect().await;
+
+        app_updater::spawn_self_update_helper(&staged_path, is_setup_asset)?;
+
+        let app_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            app_exit.exit(0);
+        });
+        Ok(())
     }
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3692,6 +3681,17 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             let st_boot = backend_setup.clone();
             let h_boot = handle.clone();
             tauri::async_runtime::spawn(async move {
+                // Sweep any leftover update installers/helpers/temp fragments so old files never pile up
+                if !is_tour_mode {
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                        let _ = tokio::task::spawn_blocking(
+                            app_updater::cleanup_stale_updates_with_retries,
+                        )
+                        .await;
+                    });
+                }
+
                 // Load recordings & photos off-thread immediately after first paint
                 let st_media = st_boot.clone();
                 let h_media = h_boot.clone();
@@ -3914,6 +3914,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::obs_toggle_virtual_cam,
             commands::obs_toggle_record,
             commands::check_app_update,
+            commands::install_app_update,
             commands::wireless_adb_pair,
             commands::wireless_adb_connect,
             commands::wireless_adb_disconnect,

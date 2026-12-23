@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use scrcpy_cam_studio::app_updater;
 use scrcpy_cam_studio::command_builder::{self, build_scrcpy_command};
 use scrcpy_cam_studio::models::{
     builtin_presets, CameraInfo, CameraSizeEntry, SizingMode, StudioSettings, TorchMode,
@@ -15,6 +16,36 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+
+    if let Some(flag) = args.get(1).map(String::as_str) {
+        if flag == "--apply-portable-update" && args.len() >= 4 {
+            let Ok(pid) = args[2].parse::<u32>() else {
+                return ExitCode::FAILURE;
+            };
+            let target = std::path::Path::new(&args[3]);
+            return match app_updater::run_apply_portable_update(pid, target) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Portable update error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if flag == "--apply-setup-update" && args.len() >= 5 {
+            let Ok(pid) = args[2].parse::<u32>() else {
+                return ExitCode::FAILURE;
+            };
+            let setup_exe = std::path::Path::new(&args[3]);
+            let target = std::path::Path::new(&args[4]);
+            return match app_updater::run_apply_setup_update(pid, setup_exe, target) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("Setup update error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
 
     if args.iter().any(|a| a == "--self-test") {
         return match run_self_test() {

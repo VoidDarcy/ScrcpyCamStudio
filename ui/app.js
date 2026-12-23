@@ -108,6 +108,8 @@
   let framingAnimRaf = 0;
   let customFramingShot = { zoom: 1.5, panX: 0, panY: 0 };
   let latestUpdateUrl = "";
+  let latestUpdateInfo = null;
+  let isInstallingUpdate = false;
   let previewEditorOpen = false;
   let proGradeReturnMode = "video";
   let orbPrimaryLayer = "layers"; // "layers" | "grade"
@@ -1168,6 +1170,7 @@
     const metaEl = wrap.querySelector(".cselect-trigger-meta");
     const menu = wrap.querySelector(".cselect-menu");
 
+    wrap.classList.toggle("hidden", sel.classList.contains("hidden"));
     wrap.classList.toggle("disabled", Boolean(sel.disabled));
     trigger.disabled = Boolean(sel.disabled);
 
@@ -4488,14 +4491,57 @@
   function renderUpdatePill(info) {
     const pill = $("btn-update-pill");
     const lbl = $("lbl-update-pill");
+    const installBtn = $("btn-install-update");
     if (!pill || !lbl) return;
+    latestUpdateInfo = info || null;
+    if (isInstallingUpdate) return;
     if (info && info.has_update && info.release_url) {
       latestUpdateUrl = info.release_url;
-      lbl.textContent = `v${info.latest_version} available`;
+      const canSelf = Boolean(info.can_self_update);
+      lbl.textContent = canSelf ? `Update to v${info.latest_version}` : `v${info.latest_version} available`;
+      pill.title = canSelf
+        ? `Click to download, install v${info.latest_version}, and restart automatically (old files cleaned up)`
+        : `Open GitHub Releases to download v${info.latest_version}`;
+      pill.disabled = false;
       animateHiddenToggle(pill, true, "translate3d(0, -5px, 0) scale(0.94)", 260);
+      if (installBtn) {
+        installBtn.textContent = `Update to v${info.latest_version}`;
+        installBtn.disabled = false;
+        animateHiddenToggle(installBtn, canSelf, "translate3d(0, -4px, 0) scale(0.96)", 240);
+      }
     } else {
       latestUpdateUrl = "";
       pill.classList.add("hidden");
+      installBtn?.classList.add("hidden");
+    }
+  }
+
+  async function triggerOneClickUpdate() {
+    if (isInstallingUpdate || !latestUpdateInfo?.has_update) return;
+    if (!latestUpdateInfo.can_self_update) {
+      if (latestUpdateUrl) invoke("open_path", { path: latestUpdateUrl }).catch(() => {});
+      return;
+    }
+    const pill = $("btn-update-pill");
+    const lbl = $("lbl-update-pill");
+    const installBtn = $("btn-install-update");
+    const status = $("shortcut-status");
+    isInstallingUpdate = true;
+    if (pill) pill.disabled = true;
+    if (installBtn) {
+      installBtn.disabled = true;
+      installBtn.textContent = "Starting update...";
+    }
+    if (lbl) lbl.textContent = "Starting update...";
+    if (status) status.textContent = `Downloading v${latestUpdateInfo.latest_version}...`;
+    try {
+      await invoke("install_app_update");
+    } catch (err) {
+      isInstallingUpdate = false;
+      const msg = String(err || "Update failed.");
+      showCamToast(msg);
+      if (status) status.textContent = `Update failed: ${msg}`;
+      if (latestUpdateInfo) renderUpdatePill(latestUpdateInfo);
     }
   }
 
@@ -5331,13 +5377,22 @@
     });
 
     // Top bar & Tabs
+    const onStartSessionErr = (err) => {
+      const msg = String(err || "Could not start camera — see CLI & Logs.");
+      showCamToast(msg);
+      const drawer = $("cli-drawer");
+      if (drawer?.classList.contains("hidden")) {
+        drawer.classList.remove("hidden");
+        animateReveal(drawer, "translate3d(0, 12px, 0)", 260);
+      }
+    };
     $("btn-rescan").onclick = () => invoke("scan_devices").catch(() => {});
-    $("btn-start-cam-only").onclick = () => invoke("start_session", { skipObs: true }).catch(() => {});
-    $("btn-open-obs").onclick = () => invoke("open_obs_now").catch(() => {});
+    $("btn-start-cam-only").onclick = () => invoke("start_session", { skipObs: true }).catch(onStartSessionErr);
+    $("btn-open-obs").onclick = () => invoke("open_obs_now").catch((err) => showCamToast(String(err || "OBS Studio not found")));
     $("btn-primary-action").onclick = () =>
-      boot.is_running ? invoke("stop_session").catch(() => {}) : invoke("start_session", { skipObs: false }).catch(() => {});
+      boot.is_running ? invoke("stop_session").catch(() => {}) : invoke("start_session", { skipObs: false }).catch(onStartSessionErr);
     $("btn-photo-top-action").onclick = () =>
-      boot.is_running ? invoke("stop_session").catch(() => {}) : invoke("start_session", { skipObs: true }).catch(() => {});
+      boot.is_running ? invoke("stop_session").catch(() => {}) : invoke("start_session", { skipObs: true }).catch(onStartSessionErr);
     document.querySelectorAll("#studio-tab-group .tab-btn").forEach((b) => {
       b.onclick = () => {
         if (tabSuppressClick) {
@@ -5735,7 +5790,9 @@
         const info = await invoke("check_app_update");
         renderUpdatePill(info);
         $("shortcut-status").textContent = info.has_update
-          ? `Update available: v${info.latest_version} (current v${info.current_version}). Click the top-bar badge to open GitHub Releases.`
+          ? info.can_self_update
+            ? `Update available: v${info.latest_version} (current v${info.current_version}) — click 'Update to v${info.latest_version}' for 1-click install.`
+            : `Update available: v${info.latest_version} (current v${info.current_version}). Click the top-bar badge to open GitHub Releases.`
           : `You are up to date (v${info.current_version}).`;
       } catch (_) {
         $("shortcut-status").textContent = "Could not check GitHub Releases right now.";
@@ -5743,9 +5800,8 @@
         btn.textContent = "Check Updates";
       }
     };
-    $("btn-update-pill").onclick = () => {
-      if (latestUpdateUrl) invoke("open_path", { path: latestUpdateUrl }).catch(() => {});
-    };
+    $("btn-update-pill").onclick = triggerOneClickUpdate;
+    $("btn-install-update")?.addEventListener("click", triggerOneClickUpdate);
     $("cam-guide-btn").onclick = () => {
       const order = ["off", "9:16", "4:5", "1:1", "2.39:1"];
       const next = order[(order.indexOf(photoGuideMode) + 1) % order.length];
@@ -6575,6 +6631,15 @@
           disconnectMirrorStream();
         }
       }),
+      listen("studio://app-update-progress", (e) => {
+        const stage = e.payload?.stage || "Updating...";
+        const lbl = $("lbl-update-pill");
+        const installBtn = $("btn-install-update");
+        const status = $("shortcut-status");
+        if (lbl) lbl.textContent = stage;
+        if (installBtn) installBtn.textContent = stage;
+        if (status) status.textContent = stage;
+      }),
     ]);
   }
 
@@ -6611,6 +6676,24 @@
     $("setup-auto-scrcpy").checked = false;
     $("btn-setup-enter").click();
     await snap("03_camera_home", 320);
+
+    const previewScene = $("preview-scene");
+    if (!previewScene?.querySelector("#preview-live-raw-canvas") || !previewScene?.querySelector("#preview-grade-canvas")) {
+      throw new Error("Tiled live/grade canvases missing inside #preview-scene");
+    }
+
+    const sizingEl = $("cam-sizing-mode");
+    sizingEl.value = "size";
+    sizingEl.dispatchEvent(new Event("change"));
+    await wait(140);
+    const probedWrap = document.querySelector('.cselect[data-for="cam-probed-sizes"]');
+    if (!probedWrap || !probedWrap.classList.contains("hidden")) {
+      throw new Error("Empty #cam-probed-sizes custom select wrapper should stay hidden when no sizes are probed");
+    }
+    await snap("03a_exact_size_no_blank_select", 160);
+    sizingEl.value = "ar";
+    sizingEl.dispatchEvent(new Event("change"));
+    await wait(120);
 
     document.querySelector('[data-for="top-preset-select"] .cselect-trigger')?.click();
     await snap("03b_preset_dropdown", 320);
@@ -7010,6 +7093,35 @@
       throw new Error("Wireless ADB card controls missing in Settings tab");
     }
     await snap("11_settings", 320);
+
+    renderUpdatePill({
+      has_update: true,
+      can_self_update: true,
+      current_version: "1.1.2",
+      latest_version: "9.9.9",
+      release_url: "https://github.com/VoidDarcy/ScrcpyCamStudio/releases",
+      install_mode: "setup",
+      asset_name: "ScrcpyCamStudio-v9.9.9-Setup.exe",
+      asset_size: 5000000,
+    });
+    await wait(300);
+    const updPill = $("btn-update-pill");
+    const updLbl = $("lbl-update-pill");
+    const updSettingsBtn = $("btn-install-update");
+    if (
+      !updPill || updPill.classList.contains("hidden") ||
+      updLbl?.textContent !== "Update to v9.9.9" ||
+      !updSettingsBtn || updSettingsBtn.classList.contains("hidden") ||
+      updSettingsBtn.textContent !== "Update to v9.9.9"
+    ) {
+      throw new Error(`1-click update UI mismatch: pillHidden=${updPill?.classList.contains("hidden")} pillText="${updLbl?.textContent}" btnHidden=${updSettingsBtn?.classList.contains("hidden")} btnText="${updSettingsBtn?.textContent}"`);
+    }
+    await snap("11b_update_ready", 180);
+    renderUpdatePill({ has_update: false });
+    await wait(80);
+    if (!updPill.classList.contains("hidden") || !updSettingsBtn.classList.contains("hidden")) {
+      throw new Error("1-click update controls failed to hide when has_update=false");
+    }
 
     document.querySelector('[data-tab="camera"]').click();
     $("btn-toggle-cli").click();

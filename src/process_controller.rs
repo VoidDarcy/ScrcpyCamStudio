@@ -549,7 +549,7 @@ impl ScrcpyManager {
             record_dir,
             probed_cameras,
             skip_obs_auto_launch,
-            false,
+            0,
         )
         .await
     }
@@ -561,7 +561,7 @@ impl ScrcpyManager {
         record_dir: String,
         probed_cameras: Vec<CameraInfo>,
         skip_obs_auto_launch: bool,
-        is_fallback_retry: bool,
+        retry_stage: u8,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             {
@@ -882,18 +882,29 @@ impl ScrcpyManager {
                             .events_tx
                             .send(SessionEvent::CameraWindowDetected(None));
 
-                        if code != 0 && !was_ready && !is_fallback_retry {
-                            mgr_exit.emit_log(
-                            "warn",
-                            format!(
-                                "Camera launch failed on this phone (exit code {code}) — automatically retrying with safe compatible settings..."
-                            ),
-                        );
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            let safe = command_builder::build_safe_fallback_settings(
+                        if code != 0 && !was_ready && retry_stage < 2 {
+                            let next_stage = retry_stage + 1;
+                            let mut safe = command_builder::build_safe_fallback_settings(
                                 &settings,
                                 Some(&probed_cameras),
                             );
+                            if next_stage == 1 {
+                                mgr_exit.emit_log(
+                                    "warn",
+                                    format!(
+                                        "Camera launch failed on this phone (exit code {code}) — retrying with universal minimal compatible settings..."
+                                    ),
+                                );
+                            } else {
+                                safe.video_encoder = "c2.android.avc.encoder".to_string();
+                                mgr_exit.emit_log(
+                                    "warn",
+                                    format!(
+                                        "Hardware camera encoder failed (exit code {code}) — retrying with universal Android software H.264 encoder (c2.android.avc.encoder)..."
+                                    ),
+                                );
+                            }
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                             if let Err(err) = mgr_exit
                                 .start_internal(
                                     safe,
@@ -901,7 +912,7 @@ impl ScrcpyManager {
                                     eff_rec_dir,
                                     probed_cameras,
                                     skip_obs_auto_launch,
-                                    true,
+                                    next_stage,
                                 )
                                 .await
                             {

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.1.1)'
+        description: 'Release tag (e.g. v1.1.2)'
         required: true
-        default: 'v1.1.1'
+        default: 'v1.1.2'
         type: string
       prerelease:
         description: 'Mark as pre-release?'
@@ -94,7 +94,7 @@ jobs:
 
           $tag = $env:RELEASE_TAG
           $ver = ($tag -replace '^v', '') -replace '-.*$', ''
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.1" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "1.1.2" }
 
           $portableName = "ScrcpyCamStudio-$tag-Portable.exe"
           $portablePath = Join-Path $releaseDir $portableName
@@ -143,10 +143,9 @@ jobs:
           - Includes **Pro Color Grade** (WebGL2 preview, 3-way wheels, ``.cube`` 3D LUTs, OBS sync, interactive 3D layer stack), **Standalone Photos Mode** (fullscreen WebCodecs viewfinder), and **Custom SVG Preview Canvas** with optional app-icon sync.
 
           ### What's New in $tag
-          - **Live Camera Tiled Directly Inside Studio (Zero Floating Title Bar):** Standalone ``Start Camera`` sessions now stream via zero-latency WebCodecs H.264 directly inside the rounded preview tile in Videos mode and fullscreen in Photos mode (with zero-restart Videos <-> Photos switching). OBS & recording sessions keep ``ScrcpyCam-OBS`` tucked cleanly behind Studio at full native resolution for crisp OBS Window Capture while mirroring pure client-area frames at ~30 fps into the Studio WebGL2 preview tile.
-          - **Real-Time Color Grading on Live Video, OBS & Photos:** Pro Color Grade (LUTs, tone/WB sliders, 3-way wheels, Before/After Split Wipe, live RGB histogram, and 3D Optical Layer Stack) now renders live directly onto the tiled camera feed.
-          - **Automatic OBS WebSocket Connect & Source Matching:** Studio now auto-connects to OBS WebSocket v5 on startup, after launching OBS, and on-demand when grading, auto-matches your real OBS Window Capture source targeting ``ScrcpyCam-OBS``, updates the ``OBS LUT`` status badge live, and syncs the 33^3 ``.cube`` LUT, Color, and Crop filters automatically.
-          - **Clean Graded Photo Captures:** Saved PNG captures in Photos mode now always bake in the exact WebGL2 color grade without preview zebra stripes or raw-hold overlays.
+          - **Universal Android 12+ Camera Compatibility:** Keeps ``scrcpy-server`` command lines compact (``<= 240B``) to prevent OEM media-driver stack crashes (e.g., ``-fstack-protector`` / exit ``134`` on Exynos and similar devices), adds a 3-stage universal recovery ladder (primary → minimal compatible flags → Android AOSP software encoder ``c2.android.avc.encoder``), and falls back seamlessly to native ``scrcpy`` + tiled mirror if direct WebCodecs fails.
+          - **1-Click In-App Self-Updater (Zero File Pileup):** Click the topbar or Settings update button to download, SHA-256/PE-verify, install (silent Inno Setup for installed copies or atomic swap for Portable ``.exe``), and relaunch automatically—while sweeping stale update downloads, ``.old`` backups, and partial files on every startup.
+          - **UI & Launch Diagnostics Polish:** Fixed the blank dropdown box when ``Exact Pixel Resolution`` is selected before probing lenses, and surfaced camera launch errors cleanly with a toast and CLI & Logs drawer.
           "@
 
           gh release view "$tag" *> $null

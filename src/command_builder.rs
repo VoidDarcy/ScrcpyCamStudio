@@ -576,8 +576,10 @@ pub fn build_safe_fallback_settings(
     let mut safe = s.clone();
     safe.camera_high_speed = false;
     safe.camera_fps = 0;
+    safe.gop_seconds = 0;
+    safe.video_bitrate_mbps = 0;
     safe.h264_high_profile = false;
-    safe.video_codec = "h264".to_string();
+    safe.video_codec = String::new();
     safe.video_encoder = String::new();
     safe.video_codec_options = String::new();
     if safe.camera_select_mode == "id" {
