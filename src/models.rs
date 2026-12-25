@@ -287,12 +287,21 @@ pub struct StudioSettings {
 
     // OBS Auto-Launch & Window Behavior
     pub auto_open_obs: bool,
-    pub native_shell_launch: bool,
     pub hide_terminal_window: bool,
     pub camera_window_mode: WindowMode,
     pub obs_scene_name: String,
     pub obs_start_virtual_cam: bool,
     pub obs_start_recording: bool,
+    #[serde(default)]
+    pub obs_use_remote: bool,
+    #[serde(default)]
+    pub obs_host: String,
+    #[serde(default = "default_obs_port")]
+    pub obs_port: u16,
+    #[serde(default)]
+    pub obs_password: String,
+    #[serde(default)]
+    pub obs_use_wss: bool,
 
     // Recording
     pub record_enabled: bool,
@@ -375,12 +384,16 @@ impl Default for StudioSettings {
             keep_active: true,
             no_playback: false,
             auto_open_obs: true,
-            native_shell_launch: true,
             hide_terminal_window: true,
             camera_window_mode: WindowMode::Embed,
             obs_scene_name: String::new(),
             obs_start_virtual_cam: false,
             obs_start_recording: false,
+            obs_use_remote: false,
+            obs_host: "127.0.0.1".to_string(),
+            obs_port: 4455,
+            obs_password: String::new(),
+            obs_use_wss: false,
             record_enabled: false,
             record_format: "mp4".to_string(),
             record_filename_template: "YT_{date}_{time}_{preset}".to_string(),
@@ -433,6 +446,10 @@ impl fmt::Display for PresetItem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}  [{}]", self.name, self.badge)
     }
+}
+
+fn default_obs_port() -> u16 {
+    4455
 }
 
 fn default_true() -> bool {
@@ -533,6 +550,8 @@ pub struct ResolvedBinaries {
     pub obs_path: String,
     pub scrcpy_version: String,
     pub scrcpy_major: i32,
+    #[serde(default)]
+    pub scrcpy_minor: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,8 +2,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -138,36 +138,23 @@ impl ObsCropMath {
     }
 }
 
-pub fn read_local_obs_ws_config() -> ObsWsLocalConfig {
+fn parse_obs_ws_config_file(path: &Path) -> Option<ObsWsLocalConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
     let mut cfg = ObsWsLocalConfig {
+        found: true,
         server_port: 4455,
+        config_path: path.to_string_lossy().into_owned(),
+        server_enabled: val
+            .get("server_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        auth_required: val
+            .get("auth_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         ..ObsWsLocalConfig::default()
     };
-
-    let base: PathBuf = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    let path = base
-        .join("obs-studio")
-        .join("plugin_config")
-        .join("obs-websocket")
-        .join("config.json");
-    cfg.config_path = path.to_string_lossy().into_owned();
-
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return cfg;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return cfg;
-    };
-
-    cfg.found = true;
-    cfg.server_enabled = val
-        .get("server_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    cfg.auth_required = val
-        .get("auth_required")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if let Some(p) = val.get("server_port").and_then(Value::as_u64) {
         if let Ok(port) = u16::try_from(p) {
             if port > 0 {
@@ -178,8 +165,63 @@ pub fn read_local_obs_ws_config() -> ObsWsLocalConfig {
     if let Some(pw) = val.get("server_password").and_then(Value::as_str) {
         cfg.server_password = pw.to_string();
     }
+    Some(cfg)
+}
 
-    cfg
+pub fn read_local_obs_ws_config() -> ObsWsLocalConfig {
+    read_local_obs_ws_config_with_exe(None)
+}
+
+pub fn read_local_obs_ws_config_with_exe(obs_exe_path: Option<&str>) -> ObsWsLocalConfig {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let base: PathBuf = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    candidates.push(
+        base.join("obs-studio")
+            .join("plugin_config")
+            .join("obs-websocket")
+            .join("config.json"),
+    );
+
+    // Support OBS Portable installations (`<obs_root>/config/obs-studio/...`)
+    if let Some(exe_str) = obs_exe_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let exe_path = Path::new(exe_str);
+        for ancestor in exe_path.ancestors().skip(1).take(4) {
+            candidates.push(
+                ancestor
+                    .join("config")
+                    .join("obs-studio")
+                    .join("plugin_config")
+                    .join("obs-websocket")
+                    .join("config.json"),
+            );
+        }
+    }
+
+    for candidate in &candidates {
+        if let Some(cfg) = parse_obs_ws_config_file(candidate) {
+            return cfg;
+        }
+    }
+
+    ObsWsLocalConfig {
+        server_port: 4455,
+        config_path: candidates
+            .first()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        ..ObsWsLocalConfig::default()
+    }
+}
+
+pub fn build_obs_ws_url(host: &str, port: u16, use_wss: bool) -> String {
+    let clean_host = if host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        host.trim()
+    };
+    let clean_port = if port > 0 { port } else { 4455 };
+    let scheme = if use_wss { "wss" } else { "ws" };
+    format!("{scheme}://{clean_host}:{clean_port}")
 }
 
 pub fn compute_auth_string(password: &str, salt: &str, challenge: &str) -> String {
@@ -242,7 +284,11 @@ impl ObsWsClient {
     }
 
     pub async fn connect_auto(&self) -> bool {
-        let cfg = read_local_obs_ws_config();
+        self.connect_auto_with_exe(None).await
+    }
+
+    pub async fn connect_auto_with_exe(&self, obs_exe_path: Option<&str>) -> bool {
+        let cfg = read_local_obs_ws_config_with_exe(obs_exe_path);
         let port = if cfg.server_port > 0 {
             cfg.server_port
         } else {
@@ -253,19 +299,24 @@ impl ObsWsClient {
         } else {
             String::new()
         };
-        self.connect("127.0.0.1", port, &pw).await
+        self.connect_with_tls("127.0.0.1", port, &pw, false).await
     }
 
     pub async fn connect(&self, host: &str, port: u16, password: &str) -> bool {
+        self.connect_with_tls(host, port, password, false).await
+    }
+
+    pub async fn connect_with_tls(
+        &self,
+        host: &str,
+        port: u16,
+        password: &str,
+        use_wss: bool,
+    ) -> bool {
         self.disconnect().await;
 
-        let clean_host = if host.trim().is_empty() {
-            "127.0.0.1"
-        } else {
-            host.trim()
-        };
         let clean_port = if port > 0 { port } else { 4455 };
-        let url = format!("ws://{clean_host}:{clean_port}");
+        let url = build_obs_ws_url(host, clean_port, use_wss);
 
         let connect_res = tokio::time::timeout(Duration::from_secs(3), connect_async(&url)).await;
         let (ws_stream, _) = match connect_res {
@@ -728,59 +779,134 @@ impl ObsWsClient {
     }
 
     pub async fn get_source_dimensions(&self, source_name: &str) -> (i32, i32) {
-        let scene_resp = self
+        let target_lower = source_name.trim().to_ascii_lowercase();
+        if target_lower.is_empty() {
+            return (1920, 1200);
+        }
+
+        let mut queue: Vec<(String, bool)> = Vec::new();
+        let prog = self
             .send_request("GetCurrentProgramScene", None, 2500)
             .await;
-        if !scene_resp.ok {
-            return (1920, 1200);
+        if prog.ok {
+            if let Some(name) = prog
+                .data
+                .get("currentProgramSceneName")
+                .and_then(Value::as_str)
+            {
+                queue.push((name.to_string(), false));
+            }
         }
-        let Some(scene_name) = scene_resp
-            .data
-            .get("currentProgramSceneName")
-            .and_then(Value::as_str)
-        else {
-            return (1920, 1200);
-        };
-
-        let id_resp = self
-            .send_request(
-                "GetSceneItemId",
-                Some(json!({ "sceneName": scene_name, "sourceName": source_name })),
-                2500,
-            )
+        let prev = self
+            .send_request("GetCurrentPreviewScene", None, 1500)
             .await;
-        if !id_resp.ok {
-            return (1920, 1200);
+        if prev.ok {
+            if let Some(name) = prev
+                .data
+                .get("currentPreviewSceneName")
+                .and_then(Value::as_str)
+            {
+                if !queue.iter().any(|(n, _)| n == name) {
+                    queue.push((name.to_string(), false));
+                }
+            }
         }
-        let Some(item_id) = id_resp.data.get("sceneItemId").and_then(Value::as_i64) else {
-            return (1920, 1200);
-        };
 
-        let tr_resp = self
-            .send_request(
-                "GetSceneItemTransform",
-                Some(json!({ "sceneName": scene_name, "sceneItemId": item_id })),
-                2500,
-            )
-            .await;
-        let Some(tr) = tr_resp.data.get("sceneItemTransform") else {
-            return (1920, 1200);
-        };
-        let sw = tr
-            .get("sourceWidth")
-            .and_then(Value::as_f64)
-            .map(|v| v.round() as i32)
-            .unwrap_or(1920);
-        let sh = tr
-            .get("sourceHeight")
-            .and_then(Value::as_f64)
-            .map(|v| v.round() as i32)
-            .unwrap_or(1200);
-        if sw >= 128 && sh >= 128 {
-            (sw, sh)
-        } else {
-            (1920, 1200)
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut inspections = 0usize;
+        while let Some((container, is_group)) = queue.pop() {
+            if inspections >= 24 {
+                break;
+            }
+            let key = format!("{is_group}:{container}");
+            if !visited.insert(key) {
+                continue;
+            }
+            inspections += 1;
+
+            let resp = if is_group {
+                self.send_request(
+                    "GetGroupSceneItemList",
+                    Some(json!({ "sceneName": container })),
+                    2500,
+                )
+                .await
+            } else {
+                self.send_request(
+                    "GetSceneItemList",
+                    Some(json!({ "sceneName": container })),
+                    2500,
+                )
+                .await
+            };
+            if !resp.ok {
+                continue;
+            }
+            let Some(items) = resp.data.get("sceneItems").and_then(Value::as_array) else {
+                continue;
+            };
+            for item in items {
+                let item_name = item
+                    .get("sourceName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if item_name.to_ascii_lowercase() == target_lower {
+                    if let Some(tr) = item.get("sceneItemTransform") {
+                        let sw = tr
+                            .get("sourceWidth")
+                            .and_then(Value::as_f64)
+                            .map(|v| v.round() as i32)
+                            .unwrap_or(0);
+                        let sh = tr
+                            .get("sourceHeight")
+                            .and_then(Value::as_f64)
+                            .map(|v| v.round() as i32)
+                            .unwrap_or(0);
+                        if sw >= 128 && sh >= 128 {
+                            return (sw, sh);
+                        }
+                    }
+                    if let Some(item_id) = item.get("sceneItemId").and_then(Value::as_i64) {
+                        let tr_resp = self
+                            .send_request(
+                                "GetSceneItemTransform",
+                                Some(json!({ "sceneName": container, "sceneItemId": item_id })),
+                                2000,
+                            )
+                            .await;
+                        if let Some(tr) = tr_resp.data.get("sceneItemTransform") {
+                            let sw = tr
+                                .get("sourceWidth")
+                                .and_then(Value::as_f64)
+                                .map(|v| v.round() as i32)
+                                .unwrap_or(0);
+                            let sh = tr
+                                .get("sourceHeight")
+                                .and_then(Value::as_f64)
+                                .map(|v| v.round() as i32)
+                                .unwrap_or(0);
+                            if sw >= 128 && sh >= 128 {
+                                return (sw, sh);
+                            }
+                        }
+                    }
+                }
+                let child_is_group = item
+                    .get("isGroup")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let src_type = item
+                    .get("sourceType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if child_is_group && !item_name.is_empty() {
+                    queue.push((item_name.to_string(), true));
+                } else if src_type == "OBS_SOURCE_TYPE_SCENE" && !item_name.is_empty() {
+                    queue.push((item_name.to_string(), false));
+                }
+            }
         }
+        (1920, 1200)
     }
 
     pub async fn get_virtual_cam_active(&self) -> Option<bool> {
@@ -856,5 +982,45 @@ mod tests {
     fn conn_gen_guard_prevents_stale_reader_disconnect() {
         assert!(!should_clear_connected(2, 1));
         assert!(should_clear_connected(2, 2));
+    }
+
+    #[test]
+    fn build_obs_ws_url_supports_ws_and_wss_and_defaults() {
+        assert_eq!(build_obs_ws_url("", 0, false), "ws://127.0.0.1:4455");
+        assert_eq!(
+            build_obs_ws_url("192.168.1.50", 4460, true),
+            "wss://192.168.1.50:4460"
+        );
+    }
+
+    #[test]
+    fn read_local_obs_ws_config_with_exe_finds_portable_config() {
+        let base = std::env::temp_dir().join(format!(
+            "scrcpy_studio_obs_portable_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let exe_dir = base.join("bin").join("64bit");
+        let cfg_dir = base
+            .join("config")
+            .join("obs-studio")
+            .join("plugin_config")
+            .join("obs-websocket");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let exe_path = exe_dir.join("obs64.exe");
+        std::fs::write(&exe_path, b"").unwrap();
+        std::fs::write(
+            cfg_dir.join("config.json"),
+            r#"{"server_enabled":true,"auth_required":true,"server_port":4477,"server_password":"secret"}"#,
+        )
+        .unwrap();
+
+        let cfg = read_local_obs_ws_config_with_exe(Some(&exe_path.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(cfg.found);
+        assert!(cfg.server_enabled);
+        assert_eq!(cfg.server_port, 4477);
+        assert_eq!(cfg.server_password, "secret");
     }
 }

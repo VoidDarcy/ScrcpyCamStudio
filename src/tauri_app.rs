@@ -143,6 +143,8 @@ struct BinariesPayload {
 #[derive(Debug, Clone, Serialize)]
 struct CamerasPayload {
     cameras: Vec<CameraInfo>,
+    video_encoders: Vec<EncoderInfo>,
+    audio_encoders: Vec<EncoderInfo>,
     summary: String,
 }
 
@@ -1062,8 +1064,31 @@ async fn sync_dock_now(app: &AppHandle, state: &BackendState) {
     }
 }
 
+async fn connect_obs_client(state: &BackendState) -> bool {
+    let (use_remote, host, port, password, use_wss, obs_path) = {
+        let g = state.inner.lock().await;
+        (
+            g.settings.obs_use_remote,
+            g.settings.obs_host.clone(),
+            g.settings.obs_port,
+            g.settings.obs_password.clone(),
+            g.settings.obs_use_wss,
+            g.binaries.obs_path.clone(),
+        )
+    };
+    if use_remote {
+        state
+            .obs_ws
+            .connect_with_tls(&host, port, &password, use_wss)
+            .await
+    } else {
+        let exe_opt = (!obs_path.trim().is_empty()).then_some(obs_path.as_str());
+        state.obs_ws.connect_auto_with_exe(exe_opt).await
+    }
+}
+
 async fn connect_and_sync_obs(app: &AppHandle, state: &BackendState) -> (bool, Vec<String>) {
-    let ok = state.obs_ws.connect_auto().await;
+    let ok = connect_obs_client(state).await;
     let sources = if ok {
         state.obs_ws.get_video_input_names().await
     } else {
@@ -1348,6 +1373,8 @@ async fn apply_devices_update(
                 "studio://cameras",
                 &CamerasPayload {
                     cameras: cams,
+                    video_encoders: g.probed_video_encoders.clone(),
+                    audio_encoders: g.probed_audio_encoders.clone(),
                     summary,
                 },
             );
@@ -1630,8 +1657,17 @@ mod commands {
                 res.audio_encoders.len()
             );
             g.probe_summary = summary.clone();
-            let entry = g.push_log("success", summary);
+            let entry = g.push_log("success", summary.clone());
             let _ = app.emit("studio://log", &entry);
+            let _ = app.emit(
+                "studio://cameras",
+                &CamerasPayload {
+                    cameras: res.cameras.clone(),
+                    video_encoders: res.video_encoders.clone(),
+                    audio_encoders: res.audio_encoders.clone(),
+                    summary,
+                },
+            );
         } else {
             let summary = if res.error_message.is_empty() {
                 "Probe failed.".to_string()
@@ -1652,7 +1688,7 @@ mod commands {
         state: tauri::State<'_, BackendState>,
         skip_obs: bool,
     ) -> Result<(), String> {
-        let (mut s, mut b, rec_dir, cams, without_obs) = {
+        let (mut s, mut b, rec_dir, cams, v_encs, without_obs) = {
             let mut g = state.inner.lock().await;
             g.save_config_quiet();
             let s = effective_settings_for_device(&g.settings, &g.detected_serial);
@@ -1699,6 +1735,7 @@ mod commands {
                 g.binaries.clone(),
                 g.effective_record_dir(),
                 g.probed_cameras.clone(),
+                g.probed_video_encoders.clone(),
                 without_obs,
             )
         };
@@ -1750,7 +1787,7 @@ mod commands {
             state.scrcpy_mgr.stop().await;
             match state
                 .photo_stream_mgr
-                .start(s.clone(), b.clone(), cams.clone())
+                .start_with_encoders(s.clone(), b.clone(), cams.clone(), v_encs.clone())
                 .await
             {
                 Ok(_) => Ok(()),
@@ -1763,14 +1800,20 @@ mod commands {
                     );
                     let _ = app.emit("studio://log", &entry);
                     let safe_s = command_builder::build_safe_fallback_settings(&s, Some(&cams));
-                    state.scrcpy_mgr.start(safe_s, b, rec_dir, cams, true).await
+                    state
+                        .scrcpy_mgr
+                        .start_with_encoders(safe_s, b, rec_dir, cams, v_encs, true)
+                        .await
                 }
                 Err(photo_err) => Err(photo_err),
             }
         } else {
             state.photo_stream_mgr.stop().await;
             state.window_mirror_mgr.stop().await;
-            state.scrcpy_mgr.start(s, b, rec_dir, cams, skip_obs).await
+            state
+                .scrcpy_mgr
+                .start_with_encoders(s, b, rec_dir, cams, v_encs, skip_obs)
+                .await
         };
         if let Err(err) = start_res {
             let mut g = state.inner.lock().await;
@@ -1956,7 +1999,7 @@ mod commands {
         state: tauri::State<'_, BackendState>,
     ) -> Result<Vec<String>, String> {
         if !state.obs_ws.is_connected() {
-            let _ = state.obs_ws.connect_auto().await;
+            let _ = connect_obs_client(state.inner()).await;
         }
         let list = state.obs_ws.get_video_input_names().await;
         let mut g = state.inner.lock().await;
@@ -1964,6 +2007,90 @@ mod commands {
             g.obs_sources = list;
         }
         Ok(g.obs_sources.clone())
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn obs_select_source(
+        state: tauri::State<'_, BackendState>,
+        source_name: String,
+    ) -> Result<(i32, i32), String> {
+        {
+            let mut g = state.inner.lock().await;
+            g.settings.obs_target_source = source_name.clone();
+            g.save_config_quiet();
+        }
+        let dims = if state.obs_ws.is_connected() && !source_name.trim().is_empty() {
+            state.obs_ws.get_source_dimensions(&source_name).await
+        } else {
+            let g = state.inner.lock().await;
+            (g.obs_source_w, g.obs_source_h)
+        };
+        let mut g = state.inner.lock().await;
+        g.obs_source_w = dims.0;
+        g.obs_source_h = dims.1;
+        Ok(dims)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn obs_apply_aspect_crop(
+        state: tauri::State<'_, BackendState>,
+        aspect_ratio: f64,
+    ) -> Result<StudioSettings, String> {
+        let target = { state.inner.lock().await.settings.obs_target_source.clone() };
+        let (sw, sh) = if state.obs_ws.is_connected() && !target.trim().is_empty() {
+            state.obs_ws.get_source_dimensions(&target).await
+        } else {
+            let g = state.inner.lock().await;
+            (g.obs_source_w, g.obs_source_h)
+        };
+        let extra = if aspect_ratio > 0.05 {
+            ObsCropMath::compute_centered_aspect_extra_crop(sw, sh, aspect_ratio)
+        } else {
+            crate::obs_ws::CropResult::default()
+        };
+        let updated = {
+            let mut g = state.inner.lock().await;
+            g.obs_source_w = sw;
+            g.obs_source_h = sh;
+            g.settings.live_crop_left = extra.left;
+            g.settings.live_crop_right = extra.right;
+            g.settings.live_crop_top = extra.top;
+            g.settings.live_crop_bottom = extra.bottom;
+            g.save_config_quiet();
+            g.settings.clone()
+        };
+        if state.obs_ws.is_connected() {
+            let crop = ObsCropMath::compute_crop(
+                sw,
+                sh,
+                updated.live_zoom,
+                updated.live_pan_x,
+                updated.live_pan_y,
+                updated.live_crop_left,
+                updated.live_crop_right,
+                updated.live_crop_top,
+                updated.live_crop_bottom,
+            );
+            let enabled = crop.left > 0 || crop.right > 0 || crop.top > 0 || crop.bottom > 0;
+            let _ = state
+                .obs_ws
+                .ensure_and_set_filter(
+                    &updated.obs_target_source,
+                    "ScrcpyStudio Crop",
+                    "crop_filter",
+                    json!({
+                        "left": crop.left,
+                        "right": crop.right,
+                        "top": crop.top,
+                        "bottom": crop.bottom,
+                    }),
+                    enabled,
+                )
+                .await;
+        }
+        Ok(updated)
     }
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2628,6 +2755,12 @@ mod commands {
     #[tauri::command]
     pub async fn open_path(path: String) -> Result<(), String> {
         open::that(path).map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
+        platform::reveal_in_explorer(std::path::Path::new(&path))
     }
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3787,6 +3920,32 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     apply_devices_update(&h_boot, &st_boot, devs, true).await;
                 }
 
+                if !is_tour_mode {
+                    let st_health = st_boot.clone();
+                    let h_health = h_boot.clone();
+                    tauri::async_runtime::spawn(async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(15)).await;
+                            let (adb, serial) = {
+                                let g = st_health.inner.lock().await;
+                                (g.binaries.adb_path.clone(), g.detected_serial.clone())
+                            };
+                            if adb.trim().is_empty() || serial.trim().is_empty() {
+                                continue;
+                            }
+                            let health =
+                                process_controller::query_phone_health(&adb, &serial).await;
+                            if health.battery_pct.is_some() || health.temp_c.is_some() {
+                                let mut g = st_health.inner.lock().await;
+                                if g.detected_serial == serial {
+                                    g.phone_health = Some(health.clone());
+                                    let _ = h_health.emit("studio://phone-health", &Some(health));
+                                }
+                            }
+                        }
+                    });
+                }
+
                 let mut backoff_secs: u64 = 2;
                 loop {
                     let adb = { st_boot.inner.lock().await.binaries.adb_path.clone() };
@@ -3881,6 +4040,8 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::focus_camera_window,
             commands::obs_connect,
             commands::obs_refresh_sources,
+            commands::obs_select_source,
+            commands::obs_apply_aspect_crop,
             commands::obs_apply_framing,
             commands::obs_apply_color,
             commands::obs_apply_pro_grade,
@@ -3896,6 +4057,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::list_recordings,
             commands::remux_recording,
             commands::open_path,
+            commands::reveal_in_explorer,
             commands::open_record_dir,
             commands::delete_recording,
             commands::save_captured_photo_png,

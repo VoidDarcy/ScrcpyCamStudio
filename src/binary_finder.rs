@@ -17,7 +17,8 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
 
     let mut res = tokio::task::spawn_blocking(move || {
         let mut inner = ResolvedBinaries {
-            scrcpy_major: 3,
+            scrcpy_major: 0,
+            scrcpy_minor: 0,
             ..ResolvedBinaries::default()
         };
 
@@ -73,9 +74,10 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
     .unwrap_or_default();
 
     if !res.scrcpy_path.is_empty() && Path::new(&res.scrcpy_path).is_file() {
-        let (ver, major) = parse_scrcpy_version(&res.scrcpy_path).await;
+        let (ver, major, minor) = parse_scrcpy_version(&res.scrcpy_path).await;
         res.scrcpy_version = ver;
         res.scrcpy_major = major;
+        res.scrcpy_minor = minor;
     }
 
     res
@@ -297,7 +299,7 @@ pub fn search_directory(
     None
 }
 
-async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
+async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32, i32) {
     static RX_VER: OnceLock<Option<Regex>> = OnceLock::new();
 
     let mut cmd = Command::new(scrcpy_path);
@@ -306,7 +308,7 @@ async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
 
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_millis(3500), cmd.output()).await
     else {
-        return (String::new(), 3);
+        return (String::new(), 0, 0);
     };
 
     let combined = format!(
@@ -325,9 +327,10 @@ async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
             .get(3)
             .map(|m| format!(".{}", m.as_str()))
             .unwrap_or_default();
-        let major = maj_str.parse::<i32>().unwrap_or(3);
-        return (format!("{maj_str}.{min_str}{patch_str}"), major);
+        let major = maj_str.parse::<i32>().unwrap_or(0);
+        let minor = min_str.parse::<i32>().unwrap_or(0);
+        return (format!("{maj_str}.{min_str}{patch_str}"), major, minor);
     }
 
-    (String::new(), 3)
+    (String::new(), 0, 0)
 }

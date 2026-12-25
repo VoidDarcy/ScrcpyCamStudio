@@ -1,4 +1,6 @@
-use crate::models::{CameraInfo, CameraSizeEntry, SizingMode, StudioSettings, TorchMode};
+use crate::models::{
+    CameraInfo, CameraMode, CameraSizeEntry, SizingMode, StudioSettings, TorchMode,
+};
 use chrono::{DateTime, Local};
 use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,33 @@ pub fn build_scrcpy_command(
     now_override: Option<DateTime<Local>>,
     probed_cameras: Option<&[CameraInfo]>,
 ) -> BuiltCommand {
+    let inferred_minor = if scrcpy_major >= 4 { 1 } else { 0 };
+    build_scrcpy_command_with_version(
+        s,
+        scrcpy_path,
+        record_dir,
+        scrcpy_major,
+        inferred_minor,
+        now_override,
+        probed_cameras,
+    )
+}
+
+pub fn build_scrcpy_command_with_version(
+    s: &StudioSettings,
+    scrcpy_path: &str,
+    record_dir: &str,
+    scrcpy_major: i32,
+    scrcpy_minor: i32,
+    now_override: Option<DateTime<Local>>,
+    probed_cameras: Option<&[CameraInfo]>,
+) -> BuiltCommand {
+    // Conservatively treat unknown version (0.0) as scrcpy 3.0 so v4/v5 flags do not crash older installs.
+    let eff_ver = if scrcpy_major <= 0 {
+        (3, 0)
+    } else {
+        (scrcpy_major, scrcpy_minor.max(0))
+    };
     let mut result = BuiltCommand::default();
     let args = &mut result.args;
 
@@ -333,7 +362,7 @@ pub fn build_scrcpy_command(
             result
                 .warnings
                 .push("Camera torch only works with the rear camera.".to_string());
-        } else if scrcpy_major > 0 && scrcpy_major < 4 {
+        } else if eff_ver < (4, 0) {
             result
                 .warnings
                 .push("Camera torch (--camera-torch) requires scrcpy 4.0+.".to_string());
@@ -358,7 +387,7 @@ pub fn build_scrcpy_command(
         s.display_orientation.trim()
     };
     if disp_ori != "0" {
-        if scrcpy_major > 0 && scrcpy_major < 3 {
+        if eff_ver < (3, 0) {
             args.push(format!("--display-orientation={disp_ori}"));
         } else {
             args.push(format!("--orientation={disp_ori}"));
@@ -377,10 +406,15 @@ pub fn build_scrcpy_command(
 
     // 5. Video Encoding
     if !s.video_codec.trim().is_empty() {
-        args.push(format!(
-            "--video-codec={}",
-            s.video_codec.trim().to_lowercase()
-        ));
+        let vc = s.video_codec.trim().to_lowercase();
+        if matches!(vc.as_str(), "vp8" | "vp9") && eff_ver < (4, 1) {
+            result.warnings.push(format!(
+                "Codec '{vc}' requires scrcpy 4.1+ — falling back to h264."
+            ));
+            args.push("--video-codec=h264".to_string());
+        } else {
+            args.push(format!("--video-codec={vc}"));
+        }
     }
     if !s.video_encoder.trim().is_empty() {
         args.push(format!("--video-encoder={}", s.video_encoder.trim()));
@@ -395,7 +429,14 @@ pub fn build_scrcpy_command(
         args.push(format!("--video-buffer={}", s.video_buffer_ms));
     }
     if s.ignore_encoder_constraints {
-        args.push("--ignore-video-encoder-constraints".to_string());
+        if eff_ver >= (4, 1) {
+            args.push("--ignore-video-encoder-constraints".to_string());
+        } else {
+            result.warnings.push(
+                "--ignore-video-encoder-constraints requires scrcpy 4.1+ and was skipped."
+                    .to_string(),
+            );
+        }
     }
     if s.print_fps {
         args.push("--print-fps".to_string());
@@ -513,13 +554,25 @@ pub fn build_scrcpy_command(
         }
         let hex = s.background_color.trim().trim_start_matches('#');
         if !hex.is_empty() {
-            args.push(format!("--background-color={hex}"));
+            if eff_ver >= (4, 0) {
+                args.push(format!("--background-color={hex}"));
+            } else {
+                result
+                    .warnings
+                    .push("--background-color requires scrcpy 4.0+ and was skipped.".to_string());
+            }
         }
         if s.disable_screensaver {
             args.push("--disable-screensaver".to_string());
         }
         if s.keep_active {
-            args.push("--keep-active".to_string());
+            if eff_ver >= (4, 0) {
+                args.push("--keep-active".to_string());
+            } else {
+                result
+                    .warnings
+                    .push("--keep-active requires scrcpy 4.0+ and was skipped.".to_string());
+            }
         }
     }
 
@@ -646,6 +699,76 @@ pub fn build_safe_fallback_settings(
     }
 
     safe
+}
+
+fn normalized_capture_orientation_for_photo(val: &str) -> &str {
+    let t = val.trim();
+    t.strip_prefix("flip").unwrap_or(t)
+}
+
+pub fn settings_require_restart(
+    s: &StudioSettings,
+    applied: Option<&StudioSettings>,
+    is_running: bool,
+) -> bool {
+    let Some(applied) = applied else {
+        return false;
+    };
+    if !is_running {
+        return false;
+    }
+    let ori_changed = if s.camera_mode == CameraMode::Photo {
+        normalized_capture_orientation_for_photo(&s.capture_orientation)
+            != normalized_capture_orientation_for_photo(&applied.capture_orientation)
+    } else {
+        s.capture_orientation != applied.capture_orientation
+    };
+    s.camera_facing != applied.camera_facing
+        || s.camera_select_mode != applied.camera_select_mode
+        || s.camera_id != applied.camera_id
+        || s.camera_sizing_mode != applied.camera_sizing_mode
+        || s.camera_size != applied.camera_size
+        || s.camera_ar != applied.camera_ar
+        || s.camera_fps != applied.camera_fps
+        || s.camera_high_speed != applied.camera_high_speed
+        || s.camera_torch_mode != applied.camera_torch_mode
+        || ori_changed
+        || s.capture_orientation_lock != applied.capture_orientation_lock
+        || s.display_orientation != applied.display_orientation
+        || (s.angle - applied.angle).abs() > 0.01
+        || s.crop_enabled != applied.crop_enabled
+        || s.crop != applied.crop
+        || s.video_codec != applied.video_codec
+        || s.video_encoder != applied.video_encoder
+        || s.video_codec_options != applied.video_codec_options
+        || s.video_bitrate_mbps != applied.video_bitrate_mbps
+        || s.gop_seconds != applied.gop_seconds
+        || s.max_fps != applied.max_fps
+        || s.video_buffer_ms != applied.video_buffer_ms
+        || s.h264_high_profile != applied.h264_high_profile
+        || s.ignore_encoder_constraints != applied.ignore_encoder_constraints
+        || s.print_fps != applied.print_fps
+        || s.audio_enabled != applied.audio_enabled
+        || s.audio_source != applied.audio_source
+        || s.audio_codec != applied.audio_codec
+        || s.audio_encoder != applied.audio_encoder
+        || s.audio_bitrate_kbps != applied.audio_bitrate_kbps
+        || s.window_title != applied.window_title
+        || s.window_borderless != applied.window_borderless
+        || s.always_on_top != applied.always_on_top
+        || s.fullscreen != applied.fullscreen
+        || s.window_width != applied.window_width
+        || s.window_height != applied.window_height
+        || s.render_driver != applied.render_driver
+        || s.background_color != applied.background_color
+        || s.disable_screensaver != applied.disable_screensaver
+        || s.keep_active != applied.keep_active
+        || s.no_playback != applied.no_playback
+        || s.serial != applied.serial
+        || s.connection_mode != applied.connection_mode
+        || s.record_enabled != applied.record_enabled
+        || s.record_format != applied.record_format
+        || s.extra_args != applied.extra_args
 }
 
 pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<Local>) -> String {
@@ -1456,5 +1579,114 @@ mod tests {
             replace_case_insensitive("straße_ẞ_{TIME}", "{time}", "120000"),
             "straße_ẞ_120000"
         );
+    }
+
+    #[test]
+    fn scrcpy_version_gating_covers_unknown_3_4_and_5() {
+        let s = StudioSettings {
+            camera_facing: "back".to_string(),
+            camera_torch_mode: TorchMode::Always,
+            background_color: "#112233".to_string(),
+            keep_active: true,
+            video_codec: "vp9".to_string(),
+            ignore_encoder_constraints: true,
+            ..StudioSettings::default()
+        };
+
+        // Unknown (0, 0) treated conservatively as 3.0
+        let v0 = build_scrcpy_command_with_version(&s, "scrcpy", ".", 0, 0, None, None);
+        assert!(!v0.args.contains(&"--camera-torch".to_string()));
+        assert!(!v0.args.iter().any(|a| a.starts_with("--background-color=")));
+        assert!(!v0.args.contains(&"--keep-active".to_string()));
+        assert!(v0.args.contains(&"--video-codec=h264".to_string()));
+        assert!(!v0
+            .args
+            .contains(&"--ignore-video-encoder-constraints".to_string()));
+
+        // scrcpy 3.3
+        let v3 = build_scrcpy_command_with_version(&s, "scrcpy", ".", 3, 3, None, None);
+        assert!(!v3.args.contains(&"--camera-torch".to_string()));
+        assert!(v3.args.contains(&"--video-codec=h264".to_string()));
+
+        // scrcpy 4.0 enables torch/bg/keep-active, still gates vp9 & ignore-encoder-constraints to 4.1
+        let v40 = build_scrcpy_command_with_version(&s, "scrcpy", ".", 4, 0, None, None);
+        assert!(v40.args.contains(&"--camera-torch".to_string()));
+        assert!(v40.args.contains(&"--background-color=112233".to_string()));
+        assert!(v40.args.contains(&"--keep-active".to_string()));
+        assert!(v40.args.contains(&"--video-codec=h264".to_string()));
+        assert!(!v40
+            .args
+            .contains(&"--ignore-video-encoder-constraints".to_string()));
+
+        // scrcpy 4.1 and 5.0 enable everything
+        for (maj, min) in [(4, 1), (5, 0)] {
+            let v = build_scrcpy_command_with_version(&s, "scrcpy", ".", maj, min, None, None);
+            assert!(v.args.contains(&"--camera-torch".to_string()));
+            assert!(v.args.contains(&"--video-codec=vp9".to_string()));
+            assert!(v
+                .args
+                .contains(&"--ignore-video-encoder-constraints".to_string()));
+        }
+    }
+
+    #[test]
+    fn settings_require_restart_detects_all_launch_fields_and_ignores_obs() {
+        let base = StudioSettings::default();
+        assert!(!settings_require_restart(&base, Some(&base), true));
+
+        // Non-restart OBS / color-grade fields
+        let mut obs_only = base.clone();
+        obs_only.live_zoom = 1.8;
+        obs_only.obs_color_brightness = 0.2;
+        obs_only.color_grade.pro_mode_enabled = true;
+        obs_only.color_grade.exposure = 0.4;
+        obs_only.camera_mode = CameraMode::Photo;
+        assert!(!settings_require_restart(&obs_only, Some(&base), true));
+
+        // Newly covered launch fields must trigger restart while running
+        let mut m = base.clone();
+        m.video_encoder = "c2.android.avc.encoder".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+        assert!(!settings_require_restart(&m, Some(&base), false));
+
+        let mut m = base.clone();
+        m.max_fps = 30;
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.audio_codec = "opus".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.audio_encoder = "c2.android.aac.encoder".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.no_playback = true;
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.serial = "ABC123".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.connection_mode = "tcpip".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.window_title = "CustomCam".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.render_driver = "vulkan".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        // Photo mode horizontal flip does not force restart
+        let mut p1 = base.clone();
+        p1.camera_mode = CameraMode::Photo;
+        p1.capture_orientation = "90".to_string();
+        let mut p2 = p1.clone();
+        p2.capture_orientation = "flip90".to_string();
+        assert!(!settings_require_restart(&p2, Some(&p1), true));
     }
 }

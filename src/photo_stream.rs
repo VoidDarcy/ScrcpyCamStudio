@@ -1,5 +1,5 @@
 use crate::command_builder;
-use crate::models::{CameraInfo, ResolvedBinaries, StudioSettings};
+use crate::models::{CameraInfo, EncoderInfo, ResolvedBinaries, StudioSettings};
 use crate::platform;
 use futures_util::SinkExt;
 use std::collections::HashSet;
@@ -8,10 +8,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -248,6 +248,25 @@ pub fn build_server_args(
     scrcpy_major: i32,
     probed_cameras: Option<&[CameraInfo]>,
 ) -> (Vec<String>, Vec<String>) {
+    let inferred_minor = if scrcpy_major >= 4 { 1 } else { 0 };
+    build_server_args_with_minor(
+        s,
+        scrcpy_version,
+        scid,
+        scrcpy_major,
+        inferred_minor,
+        probed_cameras,
+    )
+}
+
+pub fn build_server_args_with_minor(
+    s: &StudioSettings,
+    scrcpy_version: &str,
+    scid: &str,
+    scrcpy_major: i32,
+    scrcpy_minor: i32,
+    probed_cameras: Option<&[CameraInfo]>,
+) -> (Vec<String>, Vec<String>) {
     let mut photo_s = s.clone();
     photo_s.video_codec = "h264".to_string();
     photo_s.audio_enabled = false;
@@ -255,11 +274,12 @@ pub fn build_server_args(
     photo_s.no_playback = false;
     photo_s.max_fps = 0;
 
-    let built = command_builder::build_scrcpy_command(
+    let built = command_builder::build_scrcpy_command_with_version(
         &photo_s,
         "scrcpy",
         "",
-        scrcpy_major.max(3),
+        scrcpy_major,
+        scrcpy_minor,
         None,
         probed_cameras,
     );
@@ -348,6 +368,7 @@ struct ActivePhotoStream {
     forward_port: u16,
     child: Arc<Mutex<Option<Child>>>,
     stopping: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
     ws_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(windows)]
@@ -377,6 +398,17 @@ impl PhotoStreamManager {
         settings: StudioSettings,
         binaries: ResolvedBinaries,
         probed_cameras: Vec<CameraInfo>,
+    ) -> Result<String, String> {
+        self.start_with_encoders(settings, binaries, probed_cameras, Vec::new())
+            .await
+    }
+
+    pub async fn start_with_encoders(
+        &self,
+        settings: StudioSettings,
+        binaries: ResolvedBinaries,
+        probed_cameras: Vec<CameraInfo>,
+        probed_video_encoders: Vec<EncoderInfo>,
     ) -> Result<String, String> {
         self.stop().await;
 
@@ -515,14 +547,18 @@ impl PhotoStreamManager {
                         // Stage 3: Some Samsung Exynos / MediaTek hardware H.264 encoders crash
                         // with SIGABRT (-fstack-protector) on Camera2 input surfaces. Retry once
                         // using Android's universal software AVC encoder (`c2.android.avc.encoder`).
+                        let picked = crate::process_controller::pick_software_fallback_encoder(
+                            &probed_video_encoders,
+                        );
+                        let enc_desc = picked.as_deref().unwrap_or("Android default encoder");
                         let _ = self.events.send(PhotoStreamEvent::Log {
                             level: "warn".to_string(),
                             message: format!(
-                                "Safe camera fallback failed ({second_err}); retrying with Android universal software H.264 encoder (c2.android.avc.encoder)..."
+                                "Safe camera fallback failed ({second_err}); retrying with {enc_desc}..."
                             ),
                         });
                         let mut sw_fallback = fallback;
-                        sw_fallback.video_encoder = "c2.android.avc.encoder".to_string();
+                        sw_fallback.video_encoder = picked.unwrap_or_default();
                         sw_fallback.video_bitrate_mbps = 0;
                         sw_fallback.video_codec_options.clear();
                         self.spawn_and_connect(
@@ -541,6 +577,8 @@ impl PhotoStreamManager {
 
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_flag = stopping.clone();
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutdown_rx = shutdown_notify.clone();
         let active_ref = self.active.clone();
         let events_tx = self.events.clone();
         let child_for_reader = child_arc.clone();
@@ -553,7 +591,14 @@ impl PhotoStreamManager {
             let mut buf = vec![0u8; 65_536];
 
             loop {
-                match stream.read(&mut buf).await {
+                let read_res = tokio::select! {
+                    () = shutdown_rx.notified() => {
+                        let _ = stream.shutdown().await;
+                        break;
+                    }
+                    res = stream.read(&mut buf) => res,
+                };
+                match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         for pkt in assembler.push(&buf[..n]) {
@@ -565,6 +610,7 @@ impl PhotoStreamManager {
                     }
                 }
                 if stop_flag.load(Ordering::Relaxed) {
+                    let _ = stream.shutdown().await;
                     break;
                 }
             }
@@ -599,6 +645,7 @@ impl PhotoStreamManager {
                 forward_port,
                 child: child_arc,
                 stopping,
+                shutdown_notify,
                 reader_task: Some(reader_task),
                 ws_task: Some(ws_task),
                 #[cfg(windows)]
@@ -636,11 +683,12 @@ impl PhotoStreamManager {
         String,
     > {
         let scid = format!("{:08x}", next_scid() & 0x7FFF_FFFF);
-        let (server_args, warnings) = build_server_args(
+        let (server_args, warnings) = build_server_args_with_minor(
             settings,
             &binaries.scrcpy_version,
             &scid,
             binaries.scrcpy_major,
+            binaries.scrcpy_minor,
             cams_opt,
         );
         if !is_fallback {
@@ -767,8 +815,14 @@ impl PhotoStreamManager {
         };
 
         act.stopping.store(true, Ordering::SeqCst);
-        if let Some(t) = act.reader_task.take() {
-            t.abort();
+        act.shutdown_notify.notify_waiters();
+        if let Some(mut t) = act.reader_task.take() {
+            if tokio::time::timeout(Duration::from_millis(250), &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+            }
         }
         if let Some(t) = act.ws_task.take() {
             t.abort();
@@ -788,47 +842,66 @@ async fn connect_and_await_first_byte(
     port: u16,
     child_arc: &Arc<Mutex<Option<Child>>>,
 ) -> Result<TcpStream, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut last_err = "Could not connect to scrcpy-server ADB socket".to_string();
-    for _ in 0..75 {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.duration_since(now);
+        let step_timeout = remaining.min(Duration::from_millis(1500));
+
         if let Some(ref mut c) = *child_arc.lock().await {
             if let Ok(Some(status)) = c.try_wait() {
                 return Err(format!("scrcpy-server exited early ({status})"));
             }
         }
-        match TcpStream::connect(("127.0.0.1", port)).await {
-            Ok(s) => {
-                match tokio::time::timeout(Duration::from_millis(1500), s.readable()).await {
-                    Ok(Ok(())) => {
-                        let mut peek = [0u8; 1];
-                        match tokio::time::timeout(Duration::from_millis(1500), s.peek(&mut peek))
-                            .await
-                        {
-                            Ok(Ok(n)) if n > 0 => return Ok(s),
-                            Ok(Ok(_)) => {
-                                // `adb forward` closes immediately with 0 bytes until scrcpy-server
-                                // finishes binding LocalServerSocket and opening Camera2 on Android.
-                                last_err = "scrcpy-server closed video socket before sending data"
-                                    .to_string();
-                            }
-                            Ok(Err(e)) => {
-                                last_err = format!("Photo video socket read error: {e}");
-                            }
-                            Err(_) => {
-                                last_err =
-                                    "Timed out waiting for first H.264 camera frame".to_string();
-                            }
+        match tokio::time::timeout(step_timeout, TcpStream::connect(("127.0.0.1", port))).await {
+            Ok(Ok(s)) => match tokio::time::timeout(step_timeout, s.readable()).await {
+                Ok(Ok(())) => {
+                    let rem = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(1500));
+                    if rem.is_zero() {
+                        last_err = "Timed out waiting for first H.264 camera frame".to_string();
+                        break;
+                    }
+                    let mut peek = [0u8; 1];
+                    match tokio::time::timeout(rem, s.peek(&mut peek)).await {
+                        Ok(Ok(n)) if n > 0 => return Ok(s),
+                        Ok(Ok(_)) => {
+                            // `adb forward` closes immediately with 0 bytes until scrcpy-server
+                            // finishes binding LocalServerSocket and opening Camera2 on Android.
+                            last_err =
+                                "scrcpy-server closed video socket before sending data".to_string();
+                        }
+                        Ok(Err(e)) => {
+                            last_err = format!("Photo video socket read error: {e}");
+                        }
+                        Err(_) => {
+                            last_err = "Timed out waiting for first H.264 camera frame".to_string();
                         }
                     }
-                    _ => {
-                        last_err = "Timed out waiting for ADB video socket".to_string();
-                    }
                 }
-            }
-            Err(e) => {
+                _ => {
+                    last_err = "Timed out waiting for ADB video socket".to_string();
+                }
+            },
+            Ok(Err(e)) => {
                 last_err = format!("TCP connect wait: {e}");
             }
+            Err(_) => {
+                last_err = "Timed out connecting to ADB video socket".to_string();
+            }
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let sleep_dur = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(80));
+        if sleep_dur.is_zero() {
+            break;
+        }
+        tokio::time::sleep(sleep_dur).await;
     }
 
     Err(last_err)

@@ -635,6 +635,10 @@
                 <input id="input-camera-id" type="text" placeholder="Camera ID (e.g. 0)" />
               </div>
               <div class="field">
+                <span class="field-label">Probed Video Encoder (optional)</span>
+                <select id="probed-video-encoder" class="hidden"></select>
+              </div>
+              <div class="field">
                 <div class="field-row-header">
                   <span class="field-label">Tilt Angle Leveling (&deg;)</span>
                   <div class="input-row">
@@ -663,6 +667,7 @@
                     <option value="flac">flac</option>
                     <option value="raw">raw</option>
                   </select>
+                  <select id="probed-audio-encoder" class="hidden"></select>
                 </div>
                 <div class="field">
                   <span class="field-label">Audio Bitrate</span>
@@ -785,6 +790,22 @@
                   <input id="obs-source-input" type="text" value="Window Capture 2" placeholder="Window Capture 2" />
                   <p class="hint">Slider drags update your OBS source smoothly over local OBS WebSocket (port 4455).</p>
                 </div>
+                <details id="remote-obs-details" class="remote-obs-details" style="margin-top: 10px;">
+                  <summary class="field-label" style="cursor: pointer; user-select: none;">Remote / Dual-PC OBS WebSocket (optional)</summary>
+                  <div style="margin-top: 8px; display: flex; flex-direction: column; gap: 8px;">
+                    <label class="toggle-row"><input id="chk-obs-remote" type="checkbox" class="toggle-input" /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>Use remote OBS host instead of local auto-detect</span></label>
+                    <div class="grid-2">
+                      <div><span class="field-label">Host / IP</span><input id="input-obs-host" type="text" value="127.0.0.1" placeholder="192.168.1.20" /></div>
+                      <div><span class="field-label">Port</span><input id="input-obs-port" type="text" value="4455" placeholder="4455" /></div>
+                    </div>
+                    <div class="grid-2">
+                      <div><span class="field-label">WebSocket Password</span><input id="input-obs-password" type="password" placeholder="Optional password" /></div>
+                      <div style="display: flex; align-items: flex-end; padding-bottom: 6px;">
+                        <label class="toggle-row"><input id="chk-obs-wss" type="checkbox" class="toggle-input" /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>Use TLS (WSS)</span></label>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
 
               <div class="glass-card">
@@ -830,7 +851,6 @@
               <div class="input-row toggle-wrap-row">
                 <label class="toggle-row"><input id="chk-obs-vcam" type="checkbox" class="toggle-input" /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>Auto-Start OBS Virtual Cam</span></label>
                 <label class="toggle-row"><input id="chk-obs-rec" type="checkbox" class="toggle-input" /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>Auto-Start OBS Recording</span></label>
-                <label class="toggle-row"><input id="chk-native-shell" type="checkbox" class="toggle-input" /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>Classic Terminal Launch</span></label>
               </div>
               <div class="input-row toggle-wrap-row">
                 <label class="toggle-row"><input id="chk-keep-active" type="checkbox" class="toggle-input" /><span class="toggle-track"><span class="toggle-thumb"></span></span><span>Keep Camera Live Outside Studio</span></label>
@@ -999,6 +1019,7 @@
               <input id="input-wifi-code" type="text" inputmode="numeric" maxlength="7" placeholder="6-digit code (pair)" />
               <button id="btn-wifi-pair" type="button" class="btn btn-sm">Pair</button>
               <button id="btn-wifi-connect" type="button" class="btn btn-sm">Connect</button>
+              <button id="btn-wifi-disconnect" type="button" class="btn btn-sm">Disconnect</button>
             </div>
           </div>
 

@@ -20,6 +20,9 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Console::{
+    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -38,10 +41,56 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const WS_BORDER_FLAG: isize = 0x0080_0000;
+static CONSOLE_CTRL_LOCK: Mutex<()> = Mutex::new(());
+
+unsafe extern "system" fn ignore_ctrl_break(_: u32) -> BOOL {
+    BOOL(1)
+}
 
 pub fn configure_no_window(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+pub fn configure_process_spawn(cmd: &mut tokio::process::Command, hide_window: bool) {
+    let mut flags = CREATE_NEW_PROCESS_GROUP;
+    if hide_window {
+        flags |= CREATE_NO_WINDOW;
+    }
+    cmd.creation_flags(flags);
+}
+
+pub fn send_graceful_ctrl_break(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let _guard = match CONSOLE_CTRL_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    unsafe {
+        let _ = FreeConsole();
+        if AttachConsole(pid).is_err() {
+            return false;
+        }
+        let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break), true);
+        let sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid).is_ok()
+            || GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0).is_ok();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = FreeConsole();
+        let _ = SetConsoleCtrlHandler(Some(ignore_ctrl_break), false);
+        sent
+    }
+}
+
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let arg = format!("/select,{}", path.to_string_lossy());
+    Command::new("explorer.exe")
+        .arg(arg)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to reveal file in Explorer: {e}"))
 }
 
 pub fn configure_std_no_window(cmd: &mut Command) {

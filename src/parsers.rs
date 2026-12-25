@@ -35,10 +35,14 @@ pub fn parse_adb_devices(output: &str) -> Vec<DeviceInfo> {
         }
 
         let serial = parts[0].to_string();
-        let state = parts[1].to_string();
+        let (state, attr_start) = if parts[1] == "no" && parts.get(2) == Some(&"permissions") {
+            ("no permissions".to_string(), 3)
+        } else {
+            (parts[1].to_string(), 2)
+        };
         let mut model = serial.clone();
 
-        for part in &parts[2..] {
+        for part in &parts[attr_start..] {
             if let Some((k, v)) = part.split_once(':') {
                 if k == "model" || (k == "device" && model == serial) {
                     model = v.replace('_', " ");
@@ -321,5 +325,16 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(v[0].codec, "h264");
         assert_eq!(a[0].encoder, "c2.android.aac.encoder");
+    }
+
+    #[test]
+    fn parse_adb_devices_handles_no_permissions_state() {
+        let input =
+            "List of devices attached\nR58M123456\tno permissions\tusb:1-2\ttransport_id:4\n";
+        let devs = parse_adb_devices(input);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].serial, "R58M123456");
+        assert_eq!(devs[0].state, "no permissions");
+        assert_eq!(devs[0].connection_type, "usb");
     }
 }

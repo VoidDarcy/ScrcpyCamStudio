@@ -4147,7 +4147,12 @@
     $("obs-scene-name").value = S.obs_scene_name || "";
     $("chk-obs-vcam").checked = Boolean(S.obs_start_virtual_cam);
     $("chk-obs-rec").checked = Boolean(S.obs_start_recording);
-    $("chk-native-shell").checked = Boolean(S.native_shell_launch);
+    if ($("chk-obs-remote")) $("chk-obs-remote").checked = Boolean(S.obs_use_remote);
+    if ($("input-obs-host")) $("input-obs-host").value = S.obs_host || "127.0.0.1";
+    if ($("input-obs-port")) $("input-obs-port").value = String(S.obs_port || 4455);
+    if ($("input-obs-password")) $("input-obs-password").value = S.obs_password || "";
+    if ($("chk-obs-wss")) $("chk-obs-wss").checked = Boolean(S.obs_use_wss);
+    if ($("remote-obs-details") && S.obs_use_remote) $("remote-obs-details").open = true;
     $("chk-keep-active").checked = Boolean(S.keep_active);
     $("chk-borderless").checked = Boolean(S.window_borderless);
     $("chk-aot").checked = Boolean(S.always_on_top);
@@ -4564,6 +4569,7 @@
       label.style.cursor = "pointer";
       label.onclick = () => {
         S.color_grade = { ...DEFAULT_COLOR_GRADE, ...look.grade, pro_mode_enabled: true, bypass: false };
+        reloadCustomLutIfNeeded();
         syncGradeUi();
         renderPreviewDom();
         commitSettings(true);
@@ -4748,23 +4754,142 @@
     framingAnimRaf = requestAnimationFrame(tick);
   }
 
+  let lastProbedCameras = [];
+
+  function reloadCustomLutIfNeeded() {
+    ensureGradeObj();
+    const p = (S.color_grade?.custom_lut_path || "").trim();
+    if (!p || p === gradeCustomLutLoadedPath) return;
+    gradeCustomLutLoadedPath = p;
+    invoke("get_custom_lut_texture", { path: p }).then((b64) => {
+      if (b64) {
+        gradeCustomLutRgb17 = base64ToUint8(b64);
+        previewGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
+        photoGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
+        renderPreviewDom();
+      }
+    }).catch(() => {});
+  }
+
+  function populateProbedSizesForActiveCamera(cams) {
+    const sel = $("cam-probed-sizes");
+    if (!sel) return;
+    const list = Array.isArray(cams) ? cams : [];
+    let cam = null;
+    if (S?.camera_select_mode === "id" && S.camera_id) {
+      cam = list.find((c) => c.id === S.camera_id) || null;
+    }
+    if (!cam && S?.camera_facing) {
+      cam = list.find((c) => (c.facing || "").toLowerCase() === S.camera_facing.toLowerCase()) || null;
+    }
+    if (!cam && list.length > 0) cam = list[0];
+
+    const entries = cam
+      ? [...(cam.standard_sizes || []), ...(cam.high_speed_sizes || [])]
+      : [];
+    sel.innerHTML = "";
+    if (!entries.length) {
+      sel.classList.add("hidden");
+      refreshSelect(sel);
+      return;
+    }
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Pick probed camera size...";
+    sel.appendChild(placeholder);
+    const seen = new Set();
+    entries.forEach((e) => {
+      const sz = e.size || `${e.width}x${e.height}`;
+      if (!sz || seen.has(sz)) return;
+      seen.add(sz);
+      const o = document.createElement("option");
+      o.value = sz;
+      o.textContent = e.is_high_speed ? `${sz} (High Speed)` : sz;
+      sel.appendChild(o);
+    });
+    if (S?.camera_size && seen.has(S.camera_size)) sel.value = S.camera_size;
+    sel.classList.remove("hidden");
+    refreshSelect(sel);
+  }
+
+  function populateProbedControls(cams, vEncs, aEncs) {
+    if (Array.isArray(cams)) lastProbedCameras = cams;
+    const camSel = $("probed-camera-select");
+    if (camSel) {
+      camSel.innerHTML = "";
+      if (!lastProbedCameras.length) {
+        camSel.classList.add("hidden");
+      } else {
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "";
+        autoOpt.textContent = "Auto by facing";
+        camSel.appendChild(autoOpt);
+        lastProbedCameras.forEach((c) => {
+          const o = document.createElement("option");
+          o.value = c.id;
+          const sz = c.sensor_size ? ` · ${c.sensor_size}` : "";
+          o.textContent = `ID ${c.id} (${c.facing || "cam"}${sz})`;
+          camSel.appendChild(o);
+        });
+        if (S?.camera_id) camSel.value = S.camera_id;
+        camSel.classList.remove("hidden");
+      }
+      refreshSelect(camSel);
+    }
+    populateProbedSizesForActiveCamera(lastProbedCameras);
+
+    const vSel = $("probed-video-encoder");
+    if (vSel && Array.isArray(vEncs)) {
+      vSel.innerHTML = "";
+      if (!vEncs.length) {
+        vSel.classList.add("hidden");
+      } else {
+        const defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = "Default hardware video encoder";
+        vSel.appendChild(defOpt);
+        vEncs.forEach((enc) => {
+          const o = document.createElement("option");
+          o.value = enc.encoder;
+          o.textContent = `${enc.encoder} (${enc.codec})`;
+          vSel.appendChild(o);
+        });
+        if (S?.video_encoder) vSel.value = S.video_encoder;
+        vSel.classList.remove("hidden");
+      }
+      refreshSelect(vSel);
+    }
+
+    const aSel = $("probed-audio-encoder");
+    if (aSel && Array.isArray(aEncs)) {
+      aSel.innerHTML = "";
+      if (!aEncs.length) {
+        aSel.classList.add("hidden");
+      } else {
+        const defOpt = document.createElement("option");
+        defOpt.value = "";
+        defOpt.textContent = "Default audio encoder";
+        aSel.appendChild(defOpt);
+        aEncs.forEach((enc) => {
+          const o = document.createElement("option");
+          o.value = enc.encoder;
+          o.textContent = `${enc.encoder} (${enc.codec})`;
+          aSel.appendChild(o);
+        });
+        if (S?.audio_encoder) aSel.value = S.audio_encoder;
+        aSel.classList.remove("hidden");
+      }
+      refreshSelect(aSel);
+    }
+  }
+
   function applyBootstrap(payload) {
     boot = payload;
     S = payload.settings;
     const verEl = $("lbl-app-version");
     if (verEl && payload.app_version) verEl.textContent = `v${payload.app_version}`;
     ensureGradeObj();
-    if (S.color_grade.custom_lut_path && S.color_grade.custom_lut_path !== gradeCustomLutLoadedPath) {
-      gradeCustomLutLoadedPath = S.color_grade.custom_lut_path;
-      invoke("get_custom_lut_texture", { path: gradeCustomLutLoadedPath }).then((b64) => {
-        if (b64) {
-          gradeCustomLutRgb17 = base64ToUint8(b64);
-          previewGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
-          photoGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
-          renderPreviewDom();
-        }
-      }).catch(() => {});
-    }
+    reloadCustomLutIfNeeded();
     $("setup-overlay").classList.toggle("hidden", !payload.show_setup);
     $("app-shell").classList.toggle("hidden", payload.show_setup);
     if (payload.show_setup) {
@@ -4793,6 +4918,11 @@
 
     renderDevices(payload.devices, payload.phone_status_label);
     renderBinaries(payload.binaries, payload.tools_status_label);
+    populateProbedControls(
+      payload.probed_cameras || [],
+      payload.probed_video_encoders || [],
+      payload.probed_audio_encoders || []
+    );
     renderPhoneHealth(payload.phone_health);
     renderSavedLooks(payload.saved_looks || []);
     const remDev = $("chk-remember-per-device");
@@ -4812,6 +4942,9 @@
     consoleWell.innerHTML = "";
     (payload.logs || []).forEach(appendLog);
 
+    if (payload.is_running && payload.elapsed_seconds > 0) {
+      sessionStartedEpoch = Date.now() - payload.elapsed_seconds * 1000;
+    }
     applySessionState({
       is_running: payload.is_running,
       is_recording: payload.is_recording,
@@ -5574,8 +5707,42 @@
     $("chk-high-speed").onchange = (e) => { S.camera_high_speed = e.target.checked; commitSettings(true); };
     $("chk-ignore-enc").onchange = (e) => { S.ignore_encoder_constraints = e.target.checked; commitSettings(true); };
     $("chk-print-fps").onchange = (e) => { S.print_fps = e.target.checked; commitSettings(true); };
-    document.querySelectorAll("[data-camsel]").forEach((b) => { b.onclick = () => { S.camera_select_mode = b.dataset.camsel; commitSettings(true); }; });
-    $("input-camera-id").onchange = (e) => { S.camera_id = e.target.value.trim(); commitSettings(true); };
+    document.querySelectorAll("[data-camsel]").forEach((b) => { b.onclick = () => { S.camera_select_mode = b.dataset.camsel; populateProbedSizesForActiveCamera(lastProbedCameras); commitSettings(true); }; });
+    $("input-camera-id").onchange = (e) => { S.camera_id = e.target.value.trim(); populateProbedSizesForActiveCamera(lastProbedCameras); commitSettings(true); };
+    if ($("probed-camera-select")) {
+      $("probed-camera-select").onchange = (e) => {
+        const id = (e.target.value || "").trim();
+        if (id) {
+          S.camera_select_mode = "id";
+          S.camera_id = id;
+        } else {
+          S.camera_select_mode = "facing";
+        }
+        populateProbedSizesForActiveCamera(lastProbedCameras);
+        commitSettings(true);
+      };
+    }
+    if ($("cam-probed-sizes")) {
+      $("cam-probed-sizes").onchange = (e) => {
+        const sz = (e.target.value || "").trim();
+        if (!sz) return;
+        S.camera_sizing_mode = "size";
+        S.camera_size = sz;
+        commitSettings(true);
+      };
+    }
+    if ($("probed-video-encoder")) {
+      $("probed-video-encoder").onchange = (e) => {
+        S.video_encoder = (e.target.value || "").trim();
+        commitSettings(true);
+      };
+    }
+    if ($("probed-audio-encoder")) {
+      $("probed-audio-encoder").onchange = (e) => {
+        S.audio_encoder = (e.target.value || "").trim();
+        commitSettings(true);
+      };
+    }
     $("slider-angle").oninput = (e) => { S.angle = parseFloat(e.target.value); commitSettings(false); };
     $("slider-angle").onchange = () => commitSettings(true);
     $("input-angle").onchange = (e) => { S.angle = Math.max(-15, Math.min(15, parseFloat(e.target.value || "0") || 0)); commitSettings(true); };
@@ -5608,15 +5775,27 @@
       commitSettings(true); debounceObsColor();
     };
     document.querySelectorAll("[data-qcrop]").forEach((b) => {
-      b.onclick = () => {
+      b.onclick = async () => {
         document.querySelectorAll("[data-qcrop]").forEach((x) => x.classList.toggle("active", x === b));
         const k = b.dataset.qcrop;
-        S.live_crop_left = 0; S.live_crop_right = 0; S.live_crop_top = 0; S.live_crop_bottom = 0;
-        if (k === "16:9") { S.live_crop_top = 60; S.live_crop_bottom = 60; }
-        else if (k === "4:3") { S.live_crop_left = 160; S.live_crop_right = 160; }
-        else if (k === "1:1") { S.live_crop_left = 360; S.live_crop_right = 360; }
-        else if (k === "4:5") { S.live_crop_left = 480; S.live_crop_right = 480; }
-        commitSettings(true); debounceObsFraming();
+        const aspect =
+          k === "16:9" ? 16 / 9 :
+          k === "4:3" ? 4 / 3 :
+          k === "1:1" ? 1.0 :
+          k === "4:5" ? 0.8 :
+          0.0;
+        try {
+          const updated = await invoke("obs_apply_aspect_crop", { aspectRatio: aspect });
+          if (updated) {
+            S.live_crop_left = updated.live_crop_left;
+            S.live_crop_right = updated.live_crop_right;
+            S.live_crop_top = updated.live_crop_top;
+            S.live_crop_bottom = updated.live_crop_bottom;
+            syncSettingsUi();
+          }
+        } catch (err) {
+          showCamToast(String(err || "Could not apply aspect crop"));
+        }
       };
     });
     const wireCropEdge = (id, key) => {
@@ -5663,8 +5842,35 @@
       $("btn-shot-custom").classList.add("active");
       showCamToast("Saved custom framing shot");
     };
-    $("obs-source-select").onchange = (e) => { S.obs_target_source = e.target.value; commitSettings(true); };
-    $("obs-source-input").onchange = (e) => { S.obs_target_source = e.target.value; commitSettings(true); };
+    $("obs-source-select").onchange = (e) => {
+      S.obs_target_source = e.target.value;
+      commitSettings(true);
+      invoke("obs_select_source", { sourceName: e.target.value }).catch(() => {});
+    };
+    $("obs-source-input").onchange = (e) => {
+      S.obs_target_source = e.target.value;
+      commitSettings(true);
+      invoke("obs_select_source", { sourceName: e.target.value }).catch(() => {});
+    };
+    if ($("chk-obs-remote")) {
+      $("chk-obs-remote").onchange = (e) => { S.obs_use_remote = e.target.checked; commitSettings(true); };
+    }
+    if ($("input-obs-host")) {
+      $("input-obs-host").onchange = (e) => { S.obs_host = e.target.value.trim() || "127.0.0.1"; commitSettings(true); };
+    }
+    if ($("input-obs-port")) {
+      $("input-obs-port").onchange = (e) => {
+        const p = parseInt(e.target.value || "4455", 10);
+        S.obs_port = p >= 1 && p <= 65535 ? p : 4455;
+        commitSettings(true);
+      };
+    }
+    if ($("input-obs-password")) {
+      $("input-obs-password").onchange = (e) => { S.obs_password = e.target.value; commitSettings(true); };
+    }
+    if ($("chk-obs-wss")) {
+      $("chk-obs-wss").onchange = (e) => { S.obs_use_wss = e.target.checked; commitSettings(true); };
+    }
     $("chk-auto-obs").onchange = (e) => { S.auto_open_obs = e.target.checked; commitSettings(true); };
     $("chk-hide-term").onchange = (e) => { S.hide_terminal_window = e.target.checked; commitSettings(true); };
     $("obs-window-mode").onchange = (e) => { S.camera_window_mode = e.target.value; commitSettings(true); scheduleStageRectSync(); };
@@ -5674,7 +5880,6 @@
     $("obs-scene-name").onchange = (e) => { S.obs_scene_name = e.target.value; commitSettings(true); };
     $("chk-obs-vcam").onchange = (e) => { S.obs_start_virtual_cam = e.target.checked; commitSettings(true); };
     $("chk-obs-rec").onchange = (e) => { S.obs_start_recording = e.target.checked; commitSettings(true); };
-    $("chk-native-shell").onchange = (e) => { S.native_shell_launch = e.target.checked; commitSettings(true); };
     $("chk-keep-active").onchange = (e) => { S.keep_active = e.target.checked; commitSettings(true); };
     $("chk-borderless").onchange = (e) => { S.window_borderless = e.target.checked; commitSettings(true); };
     $("chk-aot").onchange = (e) => { S.always_on_top = e.target.checked; commitSettings(true); };
@@ -5719,7 +5924,7 @@
         syncGradeUi();
       }
     };
-    $("btn-open-rec-file").onclick = () => selectedRecPath && invoke("open_path", { path: selectedRecPath });
+    $("btn-open-rec-file").onclick = () => selectedRecPath && invoke("reveal_in_explorer", { path: selectedRecPath }).catch(() => {});
     $("btn-del-rec").onclick = async () => selectedRecPath && renderRecordings(await invoke("delete_recording", { path: selectedRecPath }));
 
     // Settings
@@ -5738,6 +5943,9 @@
       const res = await invoke("probe_phone_full");
       if (res.raw_output) $("raw-probe-output").textContent = res.raw_output;
       $("probe-summary").textContent = res.ok ? `Loaded ${res.cameras.length} lens(es) cleanly.` : (res.error_message || "Probe failed.");
+      if (res.ok) {
+        populateProbedControls(res.cameras || [], res.video_encoders || [], res.audio_encoders || []);
+      }
     };
     $("btn-save-preset").onclick = async () => {
       const name = $("new-preset-name").value.trim();
@@ -5786,6 +5994,18 @@
         st.textContent = String(err || "Wireless connect failed.");
       }
     };
+    if ($("btn-wifi-disconnect")) {
+      $("btn-wifi-disconnect").onclick = async () => {
+        const st = $("wifi-adb-status");
+        try {
+          st.textContent = await invoke("wireless_adb_disconnect", {
+            hostPort: $("input-wifi-addr").value || "",
+          });
+        } catch (err) {
+          st.textContent = String(err || "Wireless disconnect failed.");
+        }
+      };
+    }
     $("btn-check-updates").onclick = async () => {
       const btn = $("btn-check-updates");
       btn.textContent = "Checking...";
@@ -6597,6 +6817,7 @@
       listen("studio://settings-sync", (e) => {
         if (e.payload) {
           S = e.payload;
+          reloadCustomLutIfNeeded();
           syncSettingsUi();
           syncGradeUi();
           renderPreviewDom();
@@ -6604,7 +6825,14 @@
       }),
       listen("studio://devices", (e) => renderDevices(e.payload.devices, e.payload.phone_status_label)),
       listen("studio://binaries", (e) => renderBinaries(e.payload.binaries, e.payload.tools_status_label)),
-      listen("studio://cameras", (e) => { $("probe-summary").textContent = e.payload.summary; }),
+      listen("studio://cameras", (e) => {
+        $("probe-summary").textContent = e.payload.summary;
+        populateProbedControls(
+          e.payload.cameras || [],
+          e.payload.video_encoders,
+          e.payload.audio_encoders
+        );
+      }),
       listen("studio://recordings", (e) => renderRecordings(e.payload)),
       listen("studio://photos", (e) => renderPhotos(e.payload)),
       listen("studio://download", (e) => {

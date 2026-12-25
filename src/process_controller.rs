@@ -1,7 +1,7 @@
 use crate::command_builder::{self, quote_arg};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CameraInfo, DeviceInfo, PhoneHealth, ProbeResult, ResolvedBinaries, StudioSettings,
+    CameraInfo, DeviceInfo, EncoderInfo, PhoneHealth, ProbeResult, ResolvedBinaries, StudioSettings,
 };
 use crate::parsers;
 use crate::platform::{self, DetectedWindowInfo, DockedGeometry, OwnedJobObject};
@@ -543,23 +543,46 @@ impl ScrcpyManager {
         probed_cameras: Vec<CameraInfo>,
         skip_obs_auto_launch: bool,
     ) -> Result<(), String> {
+        self.start_with_encoders(
+            settings,
+            bins,
+            record_dir,
+            probed_cameras,
+            Vec::new(),
+            skip_obs_auto_launch,
+        )
+        .await
+    }
+
+    pub async fn start_with_encoders(
+        &self,
+        settings: StudioSettings,
+        bins: ResolvedBinaries,
+        record_dir: String,
+        probed_cameras: Vec<CameraInfo>,
+        probed_video_encoders: Vec<EncoderInfo>,
+        skip_obs_auto_launch: bool,
+    ) -> Result<(), String> {
         self.start_internal(
             settings,
             bins,
             record_dir,
             probed_cameras,
+            probed_video_encoders,
             skip_obs_auto_launch,
             0,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_internal<'a>(
         &'a self,
         settings: StudioSettings,
         bins: ResolvedBinaries,
         record_dir: String,
         probed_cameras: Vec<CameraInfo>,
+        probed_video_encoders: Vec<EncoderInfo>,
         skip_obs_auto_launch: bool,
         retry_stage: u8,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
@@ -590,11 +613,12 @@ impl ScrcpyManager {
                 let _ = std::fs::create_dir_all(&eff_rec_dir);
             }
 
-            let built = command_builder::build_scrcpy_command(
+            let built = command_builder::build_scrcpy_command_with_version(
                 &settings,
                 &bins.scrcpy_path,
                 &eff_rec_dir,
                 bins.scrcpy_major,
+                bins.scrcpy_minor,
                 None,
                 Some(&probed_cameras),
             );
@@ -614,7 +638,7 @@ impl ScrcpyManager {
             if !bins.adb_path.trim().is_empty() && Path::new(&bins.adb_path).is_file() {
                 cmd.env("ADB", &bins.adb_path);
             }
-            platform::configure_no_window(&mut cmd);
+            platform::configure_process_spawn(&mut cmd, settings.hide_terminal_window);
 
             let mut child = cmd
                 .spawn()
@@ -896,11 +920,16 @@ impl ScrcpyManager {
                                     ),
                                 );
                             } else {
-                                safe.video_encoder = "c2.android.avc.encoder".to_string();
+                                let picked = pick_software_fallback_encoder(&probed_video_encoders);
+                                let enc_desc = picked
+                                    .as_deref()
+                                    .unwrap_or("Android default encoder")
+                                    .to_string();
+                                safe.video_encoder = picked.unwrap_or_default();
                                 mgr_exit.emit_log(
                                     "warn",
                                     format!(
-                                        "Hardware camera encoder failed (exit code {code}) — retrying with universal Android software H.264 encoder (c2.android.avc.encoder)..."
+                                        "Hardware camera encoder failed (exit code {code}) — retrying with {enc_desc}..."
                                     ),
                                 );
                             }
@@ -911,6 +940,7 @@ impl ScrcpyManager {
                                     bins,
                                     eff_rec_dir,
                                     probed_cameras,
+                                    probed_video_encoders,
                                     skip_obs_auto_launch,
                                     next_stage,
                                 )
@@ -933,7 +963,7 @@ impl ScrcpyManager {
     }
 
     pub async fn stop(&self) {
-        let (mut child_opt, cam_hwnd, was_without_obs) = {
+        let (mut child_opt, cam_hwnd, pid, was_without_obs) = {
             let mut guard = self.inner.lock().await;
             let Some(sess) = guard.as_mut() else {
                 return;
@@ -942,6 +972,7 @@ impl ScrcpyManager {
             (
                 sess.child.take(),
                 sess.camera_hwnd,
+                sess.pid,
                 sess.launched_without_obs,
             )
         };
@@ -956,6 +987,10 @@ impl ScrcpyManager {
             if cam_hwnd != 0 {
                 let _ =
                     tokio::task::spawn_blocking(move || platform::post_wm_close(cam_hwnd)).await;
+            } else if pid > 0 {
+                let _ =
+                    tokio::task::spawn_blocking(move || platform::send_graceful_ctrl_break(pid))
+                        .await;
             }
             if tokio::time::timeout(Duration::from_secs(4), ch.wait())
                 .await
@@ -1146,6 +1181,25 @@ async fn pipe_log_stream<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+pub fn pick_software_fallback_encoder(probed: &[EncoderInfo]) -> Option<String> {
+    if probed.is_empty() {
+        return Some("c2.android.avc.encoder".to_string());
+    }
+    if let Some(enc) = probed
+        .iter()
+        .find(|e| e.encoder.eq_ignore_ascii_case("c2.android.avc.encoder"))
+    {
+        return Some(enc.encoder.clone());
+    }
+    if let Some(enc) = probed
+        .iter()
+        .find(|e| e.encoder.eq_ignore_ascii_case("OMX.google.h264.encoder"))
+    {
+        return Some(enc.encoder.clone());
+    }
+    None
+}
+
 pub fn full_command_line_quote_note(exe: &str, args: &[String]) -> String {
     format!(
         "{} {}",
@@ -1179,5 +1233,47 @@ mod tests {
         assert_eq!(h.battery_pct, Some(84));
         assert_eq!(h.temp_c, Some(34.5));
         assert!(h.plugged);
+    }
+
+    #[test]
+    fn pick_software_fallback_encoder_prefers_c2_then_omx_then_default() {
+        assert_eq!(
+            pick_software_fallback_encoder(&[]).as_deref(),
+            Some("c2.android.avc.encoder")
+        );
+
+        let both = vec![
+            EncoderInfo {
+                codec: "h264".to_string(),
+                encoder: "OMX.google.h264.encoder".to_string(),
+                is_video: true,
+            },
+            EncoderInfo {
+                codec: "h264".to_string(),
+                encoder: "c2.android.avc.encoder".to_string(),
+                is_video: true,
+            },
+        ];
+        assert_eq!(
+            pick_software_fallback_encoder(&both).as_deref(),
+            Some("c2.android.avc.encoder")
+        );
+
+        let omx_only = vec![EncoderInfo {
+            codec: "h264".to_string(),
+            encoder: "OMX.google.h264.encoder".to_string(),
+            is_video: true,
+        }];
+        assert_eq!(
+            pick_software_fallback_encoder(&omx_only).as_deref(),
+            Some("OMX.google.h264.encoder")
+        );
+
+        let hw_only = vec![EncoderInfo {
+            codec: "h264".to_string(),
+            encoder: "c2.qti.avc.encoder".to_string(),
+            is_video: true,
+        }];
+        assert_eq!(pick_software_fallback_encoder(&hw_only), None);
     }
 }
