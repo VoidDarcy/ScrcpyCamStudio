@@ -9,6 +9,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
 
+static FFMPEG_MISSING_CACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn clear_tool_cache() {
+    FFMPEG_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
     let pref_scrcpy = config.scrcpy_path.clone();
     let pref_adb = config.adb_path.clone();
@@ -33,6 +40,8 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
         } else {
             "ffmpeg"
         };
+        let skip_ffmpeg_scan = pref_ffmpeg.trim().is_empty()
+            && FFMPEG_MISSING_CACHED.load(std::sync::atomic::Ordering::Relaxed);
 
         let (scrcpy_path, adb_path, ffmpeg_raw, obs_path) = std::thread::scope(|s| {
             let h_scrcpy_adb = s.spawn(|| {
@@ -46,8 +55,13 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
                 );
                 (scrcpy, scrcpy_dir, adb)
             });
-            let h_ffmpeg =
-                s.spawn(|| find_tool(exe_ffmpeg, &pref_ffmpeg, None, &["ffmpeg", "yt-dlp"]));
+            let h_ffmpeg = s.spawn(|| {
+                if skip_ffmpeg_scan {
+                    String::new()
+                } else {
+                    find_tool(exe_ffmpeg, &pref_ffmpeg, None, &["ffmpeg", "yt-dlp"])
+                }
+            });
             let h_obs = s.spawn(|| find_obs(&pref_obs));
 
             let (scrcpy, scrcpy_dir, adb) = h_scrcpy_adb.join().unwrap_or_default();
@@ -59,6 +73,11 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
                         ffmpeg = side.to_string_lossy().into_owned();
                     }
                 }
+            }
+            if ffmpeg.is_empty() {
+                FFMPEG_MISSING_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                FFMPEG_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let obs = h_obs.join().unwrap_or_default();
             (scrcpy, adb, ffmpeg, obs)

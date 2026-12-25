@@ -249,7 +249,7 @@ pub fn save_config(config: &AppConfig) -> AppResult<()> {
     save_config_to(config, &config_file_path())
 }
 
-fn write_file_atomic(path: &Path, contents: &str) -> AppResult<()> {
+pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> AppResult<()> {
     static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -395,7 +395,7 @@ pub fn list_photos(photo_dir: &Path) -> Vec<PhotoFileItem> {
             .and_then(|e| e.to_str())
             .map(str::to_lowercase)
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -413,7 +413,7 @@ pub fn list_photos(photo_dir: &Path) -> Vec<PhotoFileItem> {
         let (width, height) = if ext == "png" {
             read_png_dimensions(&path)
         } else {
-            (0, 0)
+            image::image_dimensions(&path).unwrap_or((0, 0))
         };
         items.push(PhotoFileItem {
             name,

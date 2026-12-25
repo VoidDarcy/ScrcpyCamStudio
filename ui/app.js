@@ -135,7 +135,7 @@
   let gradeSplitEnabled = false;
   let gradeSplitPos = 0.5;
   let obsProGradeTimer = null;
-  let gradeCustomLutRgb17 = null;
+  let gradeCustomLutRgb33 = null;
   let gradeCustomLutLoadedPath = "";
   let previewGradeRenderer = null;
   let photoGradeRenderer = null;
@@ -1192,10 +1192,34 @@
       existingBadge.remove();
     }
 
+    const opts = Array.from(sel.options);
+    const existingBtns = Array.from(menu.querySelectorAll(".cselect-option"));
+    const canReuse =
+      existingBtns.length === opts.length &&
+      opts.every((opt, i) => {
+        const btn = existingBtns[i];
+        return (
+          btn.dataset.value === opt.value &&
+          (btn.querySelector(".cselect-option-text")?.textContent || "") === opt.textContent &&
+          (btn.querySelector(".cselect-badge")?.textContent || "") === (opt.dataset?.badge || "")
+        );
+      });
+
+    if (canReuse) {
+      opts.forEach((opt, i) => {
+        const isSel = opt.value === sel.value;
+        const btn = existingBtns[i];
+        btn.classList.toggle("selected", isSel);
+        btn.setAttribute("aria-selected", isSel ? "true" : "false");
+      });
+      return;
+    }
+
     menu.innerHTML = "";
-    Array.from(sel.options).forEach((opt) => {
+    opts.forEach((opt) => {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.dataset.value = opt.value;
       btn.className = `cselect-option${opt.value === sel.value ? " selected" : ""}`;
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", opt.value === sel.value ? "true" : "false");
@@ -1677,7 +1701,7 @@
           float s = (l - 0.5) * 1.24 + 0.5;
           return vec3(s);
         } else if (preset == 7 && u_hasCustomLut == 1) {
-          vec3 coord = (clamp(rgb, 0.0, 1.0) * 16.0 + 0.5) / 17.0;
+          vec3 coord = (clamp(rgb, 0.0, 1.0) * 32.0 + 0.5) / 33.0;
           return texture(u_customLut, coord).rgb;
         }
         return rgb;
@@ -1791,7 +1815,7 @@
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 17, 17, 17, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 33, 33, 33, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
 
     let hasCustomLut = false;
     let disposed = false;
@@ -1830,16 +1854,16 @@
       isDisposed() {
         return disposed || gl.isContextLost();
       },
-      setCustomLut(rgb17) {
+      setCustomLut(rgb33) {
         if (disposed || gl.isContextLost()) return;
-        if (!rgb17 || rgb17.length !== 17 * 17 * 17 * 3) {
+        if (!rgb33 || rgb33.length !== 33 * 33 * 33 * 3) {
           hasCustomLut = false;
           return;
         }
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_3D, lutTex);
         gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 17, 17, 17, gl.RGB, gl.UNSIGNED_BYTE, rgb17);
+        gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, 33, 33, 33, gl.RGB, gl.UNSIGNED_BYTE, rgb33);
         hasCustomLut = true;
       },
       uploadFrame(source) {
@@ -2018,8 +2042,8 @@
     }
     if (!previewGradeRenderer) {
       previewGradeRenderer = createWebGLGradeRenderer(glCanvas);
-      if (previewGradeRenderer && gradeCustomLutRgb17) {
-        previewGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+      if (previewGradeRenderer && gradeCustomLutRgb33) {
+        previewGradeRenderer.setCustomLut(gradeCustomLutRgb33);
       }
     }
     return previewGradeRenderer;
@@ -2137,8 +2161,8 @@
     }
     if (!previewGradeRenderer) {
       previewGradeRenderer = createWebGLGradeRenderer(glCanvas);
-      if (previewGradeRenderer && gradeCustomLutRgb17) {
-        previewGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+      if (previewGradeRenderer && gradeCustomLutRgb33) {
+        previewGradeRenderer.setCustomLut(gradeCustomLutRgb33);
       }
     }
     if (!previewGradeRenderer) {
@@ -2730,27 +2754,27 @@
     ctx.restore();
   }
 
-  function sampleCustomLut17Js(rgb) {
-    if (!gradeCustomLutRgb17 || gradeCustomLutRgb17.length !== 17 * 17 * 17 * 3) return rgb;
+  function sampleCustomLut33Js(rgb) {
+    if (!gradeCustomLutRgb33 || gradeCustomLutRgb33.length !== 33 * 33 * 33 * 3) return rgb;
     const clamp01 = (v) => Math.max(0, Math.min(1, v));
-    const rx = clamp01(rgb[0]) * 16;
-    const gy = clamp01(rgb[1]) * 16;
-    const bz = clamp01(rgb[2]) * 16;
-    const r0 = Math.min(16, Math.floor(rx));
-    const g0 = Math.min(16, Math.floor(gy));
-    const b0 = Math.min(16, Math.floor(bz));
-    const r1 = Math.min(16, r0 + 1);
-    const g1 = Math.min(16, g0 + 1);
-    const b1 = Math.min(16, b0 + 1);
+    const rx = clamp01(rgb[0]) * 32;
+    const gy = clamp01(rgb[1]) * 32;
+    const bz = clamp01(rgb[2]) * 32;
+    const r0 = Math.min(32, Math.floor(rx));
+    const g0 = Math.min(32, Math.floor(gy));
+    const b0 = Math.min(32, Math.floor(bz));
+    const r1 = Math.min(32, r0 + 1);
+    const g1 = Math.min(32, g0 + 1);
+    const b1 = Math.min(32, b0 + 1);
     const fr = rx - r0;
     const fg = gy - g0;
     const fb = bz - b0;
     const at = (r, g, b) => {
-      const idx = ((b * 17 + g) * 17 + r) * 3;
+      const idx = ((b * 33 + g) * 33 + r) * 3;
       return [
-        gradeCustomLutRgb17[idx] / 255,
-        gradeCustomLutRgb17[idx + 1] / 255,
-        gradeCustomLutRgb17[idx + 2] / 255,
+        gradeCustomLutRgb33[idx] / 255,
+        gradeCustomLutRgb33[idx + 1] / 255,
+        gradeCustomLutRgb33[idx + 2] / 255,
       ];
     };
     const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
@@ -2847,8 +2871,8 @@
         const l = cl(0.299 * lr + 0.587 * lg + 0.114 * lb, 0, 1);
         const s = (l - 0.5) * 1.24 + 0.5;
         lr = s; lg = s; lb = s;
-      } else if (preset === "custom" && gradeCustomLutRgb17) {
-        [lr, lg, lb] = sampleCustomLut17Js(base);
+      } else if (preset === "custom" && gradeCustomLutRgb33) {
+        [lr, lg, lb] = sampleCustomLut33Js(base);
       }
       r = base[0] + (lr - base[0]) * intensity;
       gr = base[1] + (lg - base[1]) * intensity;
@@ -4799,9 +4823,9 @@
     gradeCustomLutLoadedPath = p;
     invoke("get_custom_lut_texture", { path: p }).then((b64) => {
       if (b64) {
-        gradeCustomLutRgb17 = base64ToUint8(b64);
-        previewGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
-        photoGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
+        gradeCustomLutRgb33 = base64ToUint8(b64);
+        previewGradeRenderer?.setCustomLut(gradeCustomLutRgb33);
+        photoGradeRenderer?.setCustomLut(gradeCustomLutRgb33);
         renderPreviewDom();
       }
     }).catch(() => {});
@@ -5128,8 +5152,8 @@
         }
         if (!photoUse2dFallback && !photoGradeRenderer) {
           photoGradeRenderer = createWebGLGradeRenderer(canvas);
-          if (photoGradeRenderer && gradeCustomLutRgb17) {
-            photoGradeRenderer.setCustomLut(gradeCustomLutRgb17);
+          if (photoGradeRenderer && gradeCustomLutRgb33) {
+            photoGradeRenderer.setCustomLut(gradeCustomLutRgb33);
           }
           if (!photoGradeRenderer) {
             photoUse2dFallback = true;
@@ -5306,19 +5330,34 @@
     });
   }
 
-  function captureCanvasAsPngBase64(canvas, mirrored) {
+  function captureCanvasAsPngBytes(canvas, mirrored) {
+    const toBytes = (targetCanvas) =>
+      new Promise((resolve, reject) => {
+        if (!targetCanvas.toBlob) {
+          reject(new Error("Canvas toBlob unavailable"));
+          return;
+        }
+        targetCanvas.toBlob(async (blob) => {
+          if (!blob) {
+            reject(new Error("Failed to encode canvas PNG"));
+            return;
+          }
+          const buf = await blob.arrayBuffer();
+          resolve(new Uint8Array(buf));
+        }, "image/png");
+      });
     if (!mirrored) {
-      return canvas.toDataURL("image/png");
+      return toBytes(canvas);
     }
     const off = document.createElement("canvas");
     off.width = canvas.width;
     off.height = canvas.height;
     const ctx = off.getContext("2d");
-    if (!ctx) return canvas.toDataURL("image/png");
+    if (!ctx) return toBytes(canvas);
     ctx.translate(off.width, 0);
     ctx.scale(-1, 1);
     ctx.drawImage(canvas, 0, 0);
-    return off.toDataURL("image/png");
+    return toBytes(off);
   }
 
   async function executeCapturePhoto() {
@@ -5342,7 +5381,9 @@
           });
         }
         const isMirrored = (S?.capture_orientation || "").startsWith("flip");
-        const pngBase64 = captureCanvasAsPngBase64(liveCanvas, isMirrored);
+        const pngBytes = await captureCanvasAsPngBytes(liveCanvas, isMirrored);
+        const needsRustGrade =
+          !photoGradeRenderer && Boolean(g?.pro_mode_enabled && !g?.bypass);
         if (photoGradeRenderer && gradeLastPhotoFrame && (photoZebrasEnabled || (gradeHoldRaw && proGradeFloating))) {
           photoGradeRenderer.render(g, {
             forceRaw: Boolean(gradeHoldRaw && proGradeFloating),
@@ -5351,7 +5392,9 @@
             splitX: 0.5,
           });
         }
-        res = await invoke("save_captured_photo_png", { pngBase64 });
+        res = await invoke("save_captured_photo_raw", pngBytes, {
+          headers: { "x-apply-grade": needsRustGrade ? "1" : "0" },
+        });
       } else {
         res = await invoke("capture_photo");
       }
@@ -5396,11 +5439,28 @@
     }, 1000);
   }
 
+  let commitSettingsTimer = null;
+
   async function commitSettings(saveDisk) {
+    clearTimeout(commitSettingsTimer);
+    commitSettingsTimer = null;
     syncSettingsUi();
     const ack = await invoke("update_settings", { settings: S, saveDisk });
     animateHiddenToggle($("restart-banner"), Boolean(ack.has_pending_heavy_changes), "translate3d(0, -6px, 0) scale(0.985)", 260);
     renderCommandAndLogs(ack.command_preview, ack.output_preview);
+  }
+
+  function debounceCommitSettings(saveDisk = false, delayMs = 120) {
+    clearTimeout(commitSettingsTimer);
+    commitSettingsTimer = setTimeout(() => {
+      commitSettingsTimer = null;
+      invoke("update_settings", { settings: S, saveDisk })
+        .then((ack) => {
+          animateHiddenToggle($("restart-banner"), Boolean(ack.has_pending_heavy_changes), "translate3d(0, -6px, 0) scale(0.985)", 260);
+          renderCommandAndLogs(ack.command_preview, ack.output_preview);
+        })
+        .catch(() => {});
+    }, delayMs);
   }
 
   function debounceObsFraming() {
@@ -5733,7 +5793,13 @@
     document.querySelectorAll("[data-codec]").forEach((b) => {
       b.onclick = () => { S.video_codec = b.dataset.codec; commitSettings(true); };
     });
-    $("slider-bitrate").oninput = (e) => { S.video_bitrate_mbps = parseInt(e.target.value, 10); commitSettings(false); };
+    $("slider-bitrate").oninput = (e) => {
+      S.video_bitrate_mbps = parseInt(e.target.value, 10);
+      $("input-bitrate").value = S.video_bitrate_mbps;
+      $("lbl-bitrate").textContent = `${S.video_bitrate_mbps} Mbps`;
+      updateRangeFill(e.target);
+      debounceCommitSettings(false);
+    };
     $("slider-bitrate").onchange = () => commitSettings(true);
     $("input-bitrate").onchange = (e) => { S.video_bitrate_mbps = Math.max(2, Math.min(120, parseInt(e.target.value || "16", 10) || 16)); commitSettings(true); };
     document.querySelectorAll("[data-gop]").forEach((b) => { b.onclick = () => { S.gop_seconds = parseInt(b.dataset.gop, 10); commitSettings(true); }; });
@@ -5779,7 +5845,14 @@
         commitSettings(true);
       };
     }
-    $("slider-angle").oninput = (e) => { S.angle = parseFloat(e.target.value); commitSettings(false); };
+    $("slider-angle").oninput = (e) => {
+      S.angle = parseFloat(e.target.value);
+      $("input-angle").value = Number(S.angle || 0).toFixed(1);
+      $("lbl-angle").textContent = `${Number(S.angle || 0).toFixed(1)}°`;
+      updateRangeFill(e.target);
+      setSpringTargets(S);
+      debounceCommitSettings(false);
+    };
     $("slider-angle").onchange = () => commitSettings(true);
     $("input-angle").onchange = (e) => { S.angle = Math.max(-15, Math.min(15, parseFloat(e.target.value || "0") || 0)); commitSettings(true); };
     $("btn-reset-angle").onclick = () => { S.angle = 0; commitSettings(true); };
@@ -5789,9 +5862,24 @@
     document.querySelectorAll("[data-ab]").forEach((b) => { b.onclick = () => { S.audio_bitrate_kbps = parseInt(b.dataset.ab, 10); commitSettings(true); }; });
 
     // OBS & Framing
+    const updateObsRangeReadout = (id, val) => {
+      if (id === "slider-zoom") $("lbl-zoom").textContent = `${Number(val).toFixed(2)}x`;
+      else if (id === "slider-pan-x") $("lbl-pan-x").textContent = `${Math.round(val * 100)}%`;
+      else if (id === "slider-pan-y") $("lbl-pan-y").textContent = `${Math.round(val * 100)}%`;
+      else if (id === "slider-bri") $("lbl-bri").textContent = Number(val).toFixed(2);
+      else if (id === "slider-con") $("lbl-con").textContent = Number(val).toFixed(2);
+      else if (id === "slider-sat") $("lbl-sat").textContent = Number(val).toFixed(2);
+    };
     const wireObsRange = (id, key, onDrag) => {
       const el = $(id);
-      el.oninput = (e) => { S[key] = parseFloat(e.target.value); commitSettings(false); onDrag(); };
+      el.oninput = (e) => {
+        S[key] = parseFloat(e.target.value);
+        updateObsRangeReadout(id, S[key]);
+        updateRangeFill(e.target);
+        setSpringTargets(S);
+        onDrag();
+        debounceCommitSettings(false);
+      };
       el.onchange = () => { commitSettings(true); onDrag(); };
     };
     wireObsRange("slider-zoom", "live_zoom", debounceObsFraming);
@@ -6654,9 +6742,9 @@
         g.custom_lut_path = picked.path;
         g.custom_lut_name = picked.name;
         gradeCustomLutLoadedPath = picked.path;
-        gradeCustomLutRgb17 = base64ToUint8(picked.rgb17_b64);
-        previewGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
-        photoGradeRenderer?.setCustomLut(gradeCustomLutRgb17);
+        gradeCustomLutRgb33 = base64ToUint8(picked.rgb33_b64);
+        previewGradeRenderer?.setCustomLut(gradeCustomLutRgb33);
+        photoGradeRenderer?.setCustomLut(gradeCustomLutRgb33);
         commitSettings(true);
         debounceObsProGrade();
       } catch (_) {}
@@ -6666,7 +6754,7 @@
       g.custom_lut_path = "";
       g.custom_lut_name = "";
       if (g.lut_preset === "custom") g.lut_preset = "none";
-      gradeCustomLutRgb17 = null;
+      gradeCustomLutRgb33 = null;
       gradeCustomLutLoadedPath = "";
       previewGradeRenderer?.setCustomLut(null);
       photoGradeRenderer?.setCustomLut(null);
@@ -6693,7 +6781,7 @@
         if (g.bypass) g.bypass = false;
         syncGradeUi();
         renderPreviewDom();
-        commitSettings(false);
+        debounceCommitSettings(false);
         debounceObsProGrade();
       };
       el.onchange = () => {

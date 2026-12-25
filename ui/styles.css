@@ -1772,8 +1772,7 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   transition:
     background-color 300ms var(--ease-fluid),
     border-color 300ms var(--ease-fluid),
-    box-shadow 300ms var(--ease-fluid),
-    backdrop-filter 300ms var(--ease-fluid);
+    box-shadow 300ms var(--ease-fluid);
 }
 
 .pro-grade-panel.floating-photo-grade {
@@ -1808,8 +1807,7 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
     opacity 300ms var(--ease-fluid),
     background-color 300ms var(--ease-fluid),
     border-color 300ms var(--ease-fluid),
-    box-shadow 300ms var(--ease-fluid),
-    backdrop-filter 300ms var(--ease-fluid);
+    box-shadow 300ms var(--ease-fluid);
 }
 
 .pro-grade-panel.floating-photo-grade .inspector-grid-2 {
@@ -1840,7 +1838,6 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
     background-color 260ms var(--ease-fluid),
     border-color 260ms var(--ease-fluid),
     box-shadow 260ms var(--ease-fluid),
-    backdrop-filter 260ms var(--ease-fluid),
     transform 260ms var(--ease-fluid);
 }
 
@@ -3042,7 +3039,6 @@ input[type="range"].coral-slider.grade-track-tint::-webkit-slider-runnable-track
     background-color 260ms var(--ease-fluid),
     border-color 260ms var(--ease-fluid),
     box-shadow 260ms var(--ease-fluid),
-    backdrop-filter 260ms var(--ease-fluid),
     transform 260ms var(--ease-fluid),
     opacity 300ms var(--ease-fluid);
 }
@@ -3785,7 +3781,6 @@ input[type="range"].coral-slider.grade-track-tint::-webkit-slider-runnable-track
     background-color 260ms var(--ease-fluid),
     border-color 260ms var(--ease-fluid),
     box-shadow 260ms var(--ease-fluid),
-    backdrop-filter 260ms var(--ease-fluid),
     transform 260ms var(--ease-fluid),
     opacity 300ms var(--ease-fluid);
 }

@@ -1,6 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::models::ColorGradeSettings;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Cursor;
@@ -84,6 +85,7 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
     }
     let mut title = String::from("Custom LUT");
     let mut size: Option<usize> = None;
+    let mut size_1d: Option<usize> = None;
     let mut domain_min = [0.0_f32, 0.0, 0.0];
     let mut domain_max = [1.0_f32, 1.0, 1.0];
     let mut data: Vec<[f32; 3]> = Vec::new();
@@ -117,9 +119,18 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
             continue;
         }
         if upper.starts_with("LUT_1D_SIZE") {
-            return Err(AppError::Message(
-                "1D .cube LUTs are not supported. Please choose a 3D .cube LUT.".to_string(),
-            ));
+            let n_str = trimmed.split_whitespace().nth(1).unwrap_or("");
+            let n: usize = n_str
+                .parse()
+                .map_err(|_| AppError::Message(format!("Invalid LUT_1D_SIZE value: {n_str}")))?;
+            if !(2..=65_536).contains(&n) {
+                return Err(AppError::Message(format!(
+                    "LUT_1D_SIZE out of supported range (2..=65536): {n}"
+                )));
+            }
+            size_1d = Some(n);
+            data.reserve(n);
+            continue;
         }
         if upper.starts_with("DOMAIN_MIN") {
             let raw_vals: Vec<&str> = trimmed.split_whitespace().skip(1).take(3).collect();
@@ -162,6 +173,20 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
             continue;
         }
         if upper.starts_with("LUT_3D_INPUT_RANGE") || upper.starts_with("LUT_1D_INPUT_RANGE") {
+            let raw_vals: Vec<&str> = trimmed.split_whitespace().skip(1).take(2).collect();
+            if raw_vals.len() == 2 {
+                if let (Ok(lo), Ok(hi)) = (raw_vals[0].parse::<f32>(), raw_vals[1].parse::<f32>()) {
+                    if lo.is_finite()
+                        && hi.is_finite()
+                        && (-10.0..=10.0).contains(&lo)
+                        && (-10.0..=10.0).contains(&hi)
+                        && lo < hi
+                    {
+                        domain_min = [lo, lo, lo];
+                        domain_max = [hi, hi, hi];
+                    }
+                }
+            }
             continue;
         }
 
@@ -200,8 +225,51 @@ pub fn parse_cube_str(raw: &str) -> AppResult<CubeLut3D> {
         }
     }
 
+    if let Some(n1d) = size_1d {
+        if data.len() < n1d {
+            return Err(AppError::Message(format!(
+                "Incomplete 1D .cube LUT: expected {n1d} RGB entries, found {}.",
+                data.len()
+            )));
+        }
+        data.truncate(n1d);
+        let sample_1d = |v: f32, ch: usize| -> f32 {
+            let lo = domain_min[ch];
+            let hi = domain_max[ch];
+            let norm = ((v - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+            let fx = norm * (n1d - 1) as f32;
+            let i0 = (fx.floor() as usize).min(n1d - 1);
+            let i1 = (i0 + 1).min(n1d - 1);
+            let t = fx - i0 as f32;
+            data[i0][ch] + (data[i1][ch] - data[i0][ch]) * t
+        };
+        const N3: usize = 33;
+        let denom = (N3 - 1) as f32;
+        let mut lut3d = Vec::with_capacity(N3 * N3 * N3);
+        for bi in 0..N3 {
+            let bv = domain_min[2] + (domain_max[2] - domain_min[2]) * (bi as f32 / denom);
+            let bo = sample_1d(bv, 2);
+            for gi in 0..N3 {
+                let gv = domain_min[1] + (domain_max[1] - domain_min[1]) * (gi as f32 / denom);
+                let go = sample_1d(gv, 1);
+                for ri in 0..N3 {
+                    let rv = domain_min[0] + (domain_max[0] - domain_min[0]) * (ri as f32 / denom);
+                    let ro = sample_1d(rv, 0);
+                    lut3d.push([ro, go, bo]);
+                }
+            }
+        }
+        return Ok(CubeLut3D {
+            title,
+            size: N3,
+            domain_min,
+            domain_max,
+            data: lut3d,
+        });
+    }
+
     let n = size.ok_or_else(|| {
-        AppError::Message("Missing LUT_3D_SIZE header in .cube file.".to_string())
+        AppError::Message("Missing LUT_3D_SIZE or LUT_1D_SIZE header in .cube file.".to_string())
     })?;
     let expected = n * n * n;
     if data.len() < expected {
@@ -439,23 +507,19 @@ pub fn write_cube_file(
     custom_lut: Option<&CubeLut3D>,
     size: usize,
 ) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = bake_cube_string(s, custom_lut, size);
-    fs::write(path, text)?;
-    Ok(())
+    crate::storage::write_file_atomic(path, &text)
 }
 
-pub fn resample_lut_rgb17_base64(lut: &CubeLut3D) -> String {
-    const N: usize = 17;
-    let mut buf = Vec::with_capacity(N * N * N * 3);
-    let denom = (N - 1) as f32;
-    for b_i in 0..N {
+pub fn resample_lut_rgb_base64(lut: &CubeLut3D, n: usize) -> String {
+    let dim = n.clamp(2, 65);
+    let mut buf = Vec::with_capacity(dim * dim * dim * 3);
+    let denom = (dim - 1) as f32;
+    for b_i in 0..dim {
         let bf = b_i as f32 / denom;
-        for g_i in 0..N {
+        for g_i in 0..dim {
             let gf = g_i as f32 / denom;
-            for r_i in 0..N {
+            for r_i in 0..dim {
                 let rf = r_i as f32 / denom;
                 let [ro, go, bo] = lut.sample([rf, gf, bf]);
                 buf.push((ro.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -465,6 +529,97 @@ pub fn resample_lut_rgb17_base64(lut: &CubeLut3D) -> String {
         }
     }
     STANDARD.encode(buf)
+}
+
+pub fn resample_lut_rgb33_base64(lut: &CubeLut3D) -> String {
+    resample_lut_rgb_base64(lut, 33)
+}
+
+pub fn resample_lut_rgb17_base64(lut: &CubeLut3D) -> String {
+    resample_lut_rgb_base64(lut, 17)
+}
+
+/// Bakes the active 7-stage color grade pipeline into a 33x33x33 trilinear LUT
+/// so CPU PNG grading evaluates one fast lookup per pixel instead of per-pixel powf().
+pub fn bake_grade_lut33(s: &ColorGradeSettings, custom_lut: Option<&CubeLut3D>) -> CubeLut3D {
+    const N: usize = 33;
+    let denom = (N - 1) as f32;
+    let mut data = Vec::with_capacity(N * N * N);
+    for b_i in 0..N {
+        let bf = b_i as f32 / denom;
+        for g_i in 0..N {
+            let gf = g_i as f32 / denom;
+            for r_i in 0..N {
+                let rf = r_i as f32 / denom;
+                data.push(evaluate_rgb([rf, gf, bf], s, custom_lut));
+            }
+        }
+    }
+    CubeLut3D {
+        title: "Baked Grade 33".to_string(),
+        size: N,
+        domain_min: [0.0, 0.0, 0.0],
+        domain_max: [1.0, 1.0, 1.0],
+        data,
+    }
+}
+
+/// Encodes an RGBA8 pixel buffer into `png`, `jpeg`, or `webp`.
+pub fn encode_image_with_format(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: &str,
+    quality: u8,
+) -> AppResult<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| AppError::Message("Image dimensions overflow buffer size.".to_string()))?;
+    if rgba.len() < expected {
+        return Err(AppError::Message(format!(
+            "Image RGBA buffer too short: expected {expected} bytes, got {}.",
+            rgba.len()
+        )));
+    }
+    let slice = &rgba[..expected];
+    let q = quality.clamp(1, 100);
+    match format.trim().to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => {
+            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for px in slice.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut out = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q);
+            enc.encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+                .map_err(|e| AppError::Message(format!("JPEG encode failed: {e}")))?;
+            Ok(out)
+        }
+        "webp" => {
+            let mut out = Vec::new();
+            let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+            enc.encode(slice, width, height, image::ExtendedColorType::Rgba8)
+                .map_err(|e| AppError::Message(format!("WebP encode failed: {e}")))?;
+            Ok(out)
+        }
+        _ => {
+            let mut out = Vec::with_capacity(expected / 2);
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc
+                .write_header()
+                .map_err(|e| AppError::Message(format!("PNG encode header failed: {e}")))?;
+            writer
+                .write_image_data(slice)
+                .map_err(|e| AppError::Message(format!("PNG encode failed: {e}")))?;
+            drop(writer);
+            Ok(out)
+        }
+    }
 }
 
 pub fn apply_grade_to_png_bytes(
@@ -492,16 +647,22 @@ pub fn apply_grade_to_png_bytes(
         return Ok(png_bytes.to_vec());
     }
 
-    for px in slice.chunks_exact_mut(stride) {
-        let rgb = [
-            f32::from(px[0]) / 255.0,
-            f32::from(px[1]) / 255.0,
-            f32::from(px[2]) / 255.0,
-        ];
-        let out = evaluate_rgb(rgb, s, custom_lut);
-        px[0] = (out[0] * 255.0).round() as u8;
-        px[1] = (out[1] * 255.0).round() as u8;
-        px[2] = (out[2] * 255.0).round() as u8;
+    let baked = bake_grade_lut33(s, custom_lut);
+    let row_bytes = (info.width as usize).saturating_mul(stride);
+    if row_bytes > 0 {
+        slice.par_chunks_mut(row_bytes).for_each(|row| {
+            for px in row.chunks_exact_mut(stride) {
+                let rgb = [
+                    f32::from(px[0]) / 255.0,
+                    f32::from(px[1]) / 255.0,
+                    f32::from(px[2]) / 255.0,
+                ];
+                let out = baked.sample(rgb);
+                px[0] = (out[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[1] = (out[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                px[2] = (out[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        });
     }
 
     let mut out_bytes = Vec::with_capacity(png_bytes.len());
@@ -649,5 +810,77 @@ mod tests {
 
         let bad_domain = "LUT_3D_SIZE 2\nDOMAIN_MIN 1.0 0.0 0.0\nDOMAIN_MAX 0.5 1.0 1.0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n0 0 0\n";
         assert!(parse_cube_str(bad_domain).is_err());
+    }
+
+    #[test]
+    fn parse_cube_supports_1d_lut_and_input_range() {
+        let cube_1d = "TITLE \"Gamma 1D\"\nLUT_1D_SIZE 4\nLUT_1D_INPUT_RANGE 0.0 1.0\n0.0 0.0 0.0\n0.25 0.30 0.35\n0.60 0.65 0.70\n1.0 1.0 1.0\n";
+        let lut = parse_cube_str(cube_1d).unwrap();
+        assert_eq!(lut.size, 33);
+        assert_eq!(lut.data.len(), 33 * 33 * 33);
+        let mid = lut.sample([0.5, 0.5, 0.5]);
+        assert!(mid[0] > 0.40 && mid[0] < 0.45);
+        assert!(mid[1] > mid[0] && mid[2] > mid[1]);
+
+        let cube_range = "LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0.0 2.0\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+        let lut_r = parse_cube_str(cube_range).unwrap();
+        assert_eq!(lut_r.domain_max, [2.0, 2.0, 2.0]);
+        let s = lut_r.sample([1.0, 0.0, 0.0]);
+        assert!(approx_eq(s[0], 0.5, 1e-4));
+    }
+
+    #[test]
+    fn resample_lut_rgb33_base64_has_exact_byte_length() {
+        let cube =
+            parse_cube_str(&bake_cube_string(&ColorGradeSettings::default(), None, 3)).unwrap();
+        let b64 = resample_lut_rgb33_base64(&cube);
+        let raw = STANDARD.decode(b64).unwrap();
+        assert_eq!(raw.len(), 33 * 33 * 33 * 3);
+    }
+
+    #[test]
+    fn encode_image_with_format_outputs_valid_png_jpeg_and_webp() {
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png = encode_image_with_format(&rgba, 2, 2, "png", 92).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let jpg = encode_image_with_format(&rgba, 2, 2, "jpeg", 90).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        let webp = encode_image_with_format(&rgba, 2, 2, "webp", 90).unwrap();
+        assert!(webp.starts_with(b"RIFF") && &webp[8..12] == b"WEBP");
+    }
+
+    #[test]
+    fn grade_matches_shared_golden_vectors() {
+        #[derive(serde::Deserialize)]
+        struct GoldenCase {
+            name: String,
+            settings: ColorGradeSettings,
+            samples: Vec<([f32; 3], [f32; 3])>,
+        }
+        let raw = include_str!("../tests/grade_golden.json");
+        let cases: Vec<GoldenCase> = serde_json::from_str(raw).unwrap();
+        assert!(!cases.is_empty());
+        let tol = 1.0 / 255.0;
+        for case in cases {
+            assert_eq!(case.samples.len(), 64, "case {}", case.name);
+            for (input, expected) in case.samples {
+                let got = evaluate_rgb(input, &case.settings, None);
+                for ch in 0..3 {
+                    let delta = (got[ch] - expected[ch]).abs();
+                    assert!(
+                        delta < tol,
+                        "case {} input {:?} ch {ch}: rust={} golden={} delta={delta}",
+                        case.name,
+                        input,
+                        got[ch],
+                        expected[ch]
+                    );
+                }
+            }
+        }
     }
 }

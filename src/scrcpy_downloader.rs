@@ -299,6 +299,8 @@ pub async fn download_latest_scrcpy(
     }
     let mut downloaded: u64 = 0;
     let mut hasher = Sha256::new();
+    let mut last_emit = std::time::Instant::now();
+    let mut last_pct: u8 = 0;
 
     {
         let mut out_file = tokio::fs::File::create(&part_path).await?;
@@ -324,11 +326,20 @@ pub async fn download_latest_scrcpy(
                 let _ = fs::remove_file(&part_path);
                 return Err(AppError::Io(e));
             }
-            emit(
-                &format!("Downloading {}...", asset.name),
-                downloaded,
-                total_bytes,
-            );
+            let pct = total_bytes
+                .filter(|&t| t > 0)
+                .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u8)
+                .unwrap_or(0);
+            if pct >= last_pct.saturating_add(2) || last_emit.elapsed() >= Duration::from_millis(80)
+            {
+                last_pct = pct;
+                last_emit = std::time::Instant::now();
+                emit(
+                    &format!("Downloading {}...", asset.name),
+                    downloaded,
+                    total_bytes,
+                );
+            }
         }
         out_file.flush().await?;
     }

@@ -125,7 +125,7 @@ pub struct PickedLutPayload {
     pub path: String,
     pub name: String,
     pub size: usize,
-    pub rgb17_b64: String,
+    pub rgb33_b64: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1643,6 +1643,7 @@ mod commands {
                 g.binaries.clone(),
             )
         };
+        process_controller::clear_probe_cache().await;
         let res = process_controller::probe_device_full(&s, &b).await;
         let mut g = state.inner.lock().await;
         g.raw_probe_output = res.raw_output.clone();
@@ -2365,7 +2366,7 @@ mod commands {
         let path_clone = path.clone();
         let lut = tokio::task::spawn_blocking(move || {
             let parsed = color_grade::load_cube_file(&path_clone)?;
-            let b64 = color_grade::resample_lut_rgb17_base64(&parsed);
+            let b64 = color_grade::resample_lut_rgb33_base64(&parsed);
             Ok::<(CubeLut3D, String), crate::error::AppError>((parsed, b64))
         })
         .await
@@ -2391,7 +2392,7 @@ mod commands {
             path: path_str,
             name,
             size,
-            rgb17_b64: lut.1,
+            rgb33_b64: lut.1,
         }))
     }
 
@@ -2404,7 +2405,7 @@ mod commands {
         let Some(lut) = load_or_cached_custom_lut(state.inner(), &path).await else {
             return Ok(None);
         };
-        let b64 = tokio::task::spawn_blocking(move || color_grade::resample_lut_rgb17_base64(&lut))
+        let b64 = tokio::task::spawn_blocking(move || color_grade::resample_lut_rgb33_base64(&lut))
             .await
             .map_err(|e| format!("LUT resample worker failed: {e}"))?;
         Ok(Some(b64))
@@ -2925,6 +2926,81 @@ mod commands {
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     #[tauri::command]
+    pub async fn save_captured_photo_raw(
+        app: AppHandle,
+        state: tauri::State<'_, BackendState>,
+        request: tauri::ipc::Request<'_>,
+    ) -> Result<PhotoCapturePayload, String> {
+        let (grade_cfg, custom_lut_path) = {
+            let g = state.inner.lock().await;
+            if !g.is_running {
+                return Err("Start Camera (without OBS) before clicking a picture.".to_string());
+            }
+            if !g.launched_without_obs {
+                return Err(
+                    "Photo capture only works when launched without OBS. Stop this session and click Start Camera."
+                        .to_string(),
+                );
+            }
+            (
+                g.settings.color_grade.clone(),
+                g.settings.color_grade.custom_lut_path.clone(),
+            )
+        };
+
+        let apply_grade = request
+            .headers()
+            .get("x-apply-grade")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+        let raw_bytes = match request.body() {
+            tauri::ipc::InvokeBody::Raw(b) => b.clone(),
+            tauri::ipc::InvokeBody::Json(_) => {
+                return Err("Expected raw binary PNG body.".to_string());
+            }
+        };
+        if raw_bytes.len() < 24 || &raw_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return Err("Captured image payload is not a valid PNG.".to_string());
+        }
+
+        let final_bytes = if apply_grade && grade_cfg.is_active() {
+            let custom_lut = load_or_cached_custom_lut(state.inner(), &custom_lut_path).await;
+            tokio::task::spawn_blocking(move || {
+                color_grade::apply_grade_to_png_bytes(&raw_bytes, &grade_cfg, custom_lut.as_deref())
+            })
+            .await
+            .map_err(|e| format!("Photo grading worker failed: {e}"))?
+            .map_err(|e| e.to_string())?
+        } else {
+            raw_bytes
+        };
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&final_bytes));
+        let reader = decoder
+            .read_info()
+            .map_err(|e| format!("Corrupt PNG image header: {e}"))?;
+        let info = reader.info();
+        let (width, height) = (info.width, info.height);
+
+        let photos_dir = storage::default_photos_dir();
+        let _ = std::fs::create_dir_all(&photos_dir);
+        let filename = format!("Photo_{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f"));
+        let out_path = photos_dir.join(&filename);
+        std::fs::write(&out_path, &final_bytes)
+            .map_err(|e| format!("Could not save captured photo: {e}"))?;
+
+        Ok(build_photo_capture_payload(
+            &app,
+            state.inner(),
+            &out_path,
+            (width, height),
+            &final_bytes,
+        )
+        .await)
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
     pub async fn capture_photo(
         app: AppHandle,
         state: tauri::State<'_, BackendState>,
@@ -3376,6 +3452,7 @@ mod commands {
         app: AppHandle,
         state: tauri::State<'_, BackendState>,
     ) -> Result<BinariesPayload, String> {
+        binary_finder::clear_tool_cache();
         let cfg = { state.inner.lock().await.config.clone() };
         let bins = binary_finder::detect_all(&cfg).await;
         let payload = {
@@ -3400,6 +3477,7 @@ mod commands {
         adb: String,
         ffmpeg: String,
     ) -> Result<BinariesPayload, String> {
+        binary_finder::clear_tool_cache();
         let cfg = {
             let mut g = state.inner.lock().await;
             g.config.scrcpy_path = scrcpy.trim().to_string();
@@ -4094,6 +4172,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::open_record_dir,
             commands::delete_recording,
             commands::save_captured_photo_png,
+            commands::save_captured_photo_raw,
             commands::capture_photo,
             commands::list_photos,
             commands::open_photos_dir,
