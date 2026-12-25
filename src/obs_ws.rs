@@ -197,21 +197,29 @@ type WsSink = futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<Tcp
 #[derive(Clone)]
 pub struct ObsWsClient {
     sink: Arc<Mutex<Option<WsSink>>>,
+    reader_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<ObsWsResponse>>>>,
     ensured_filters: Arc<Mutex<HashMap<String, bool>>>,
     connected: Arc<AtomicBool>,
+    conn_gen: Arc<AtomicU64>,
     req_seq: Arc<AtomicU64>,
     obs_version: Arc<Mutex<String>>,
     events_tx: mpsc::UnboundedSender<ObsEvent>,
+}
+
+fn should_clear_connected(current_gen: u64, task_gen: u64) -> bool {
+    current_gen == task_gen
 }
 
 impl ObsWsClient {
     pub fn new(events_tx: mpsc::UnboundedSender<ObsEvent>) -> Self {
         Self {
             sink: Arc::new(Mutex::new(None)),
+            reader_task: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             ensured_filters: Arc::new(Mutex::new(HashMap::new())),
             connected: Arc::new(AtomicBool::new(false)),
+            conn_gen: Arc::new(AtomicU64::new(0)),
             req_seq: Arc::new(AtomicU64::new(0)),
             obs_version: Arc::new(Mutex::new(String::new())),
             events_tx,
@@ -344,12 +352,13 @@ impl ObsWsClient {
             return false;
         }
 
+        let my_gen = self.conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.ensured_filters.lock().await.clear();
         *self.sink.lock().await = Some(write);
         self.connected.store(true, Ordering::SeqCst);
 
         let client_clone = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             while let Some(msg_res) = read.next().await {
                 match msg_res {
                     Ok(Message::Text(raw)) => {
@@ -391,11 +400,14 @@ impl ObsWsClient {
                 }
             }
 
-            if client_clone.connected.swap(false, Ordering::SeqCst) {
+            if should_clear_connected(client_clone.conn_gen.load(Ordering::SeqCst), my_gen)
+                && client_clone.connected.swap(false, Ordering::SeqCst)
+            {
                 client_clone.emit_log("[obs] Disconnected from OBS Studio.");
                 client_clone.notify_state(false, "OBS Offline");
             }
         });
+        *self.reader_task.lock().await = Some(handle);
 
         let ver_resp = self.send_request("GetVersion", None, 3000).await;
         let ver = if ver_resp.ok {
@@ -423,11 +435,16 @@ impl ObsWsClient {
     }
 
     pub async fn disconnect(&self) {
+        self.conn_gen.fetch_add(1, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         self.ensured_filters.lock().await.clear();
 
         if let Some(mut sink) = self.sink.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_millis(400), sink.close()).await;
+        }
+        if let Some(task) = self.reader_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
         }
 
         let mut pending = self.pending.lock().await;
@@ -481,6 +498,10 @@ impl ObsWsClient {
 
         if !send_ok {
             self.pending.lock().await.remove(&req_id);
+            if self.connected.swap(false, Ordering::SeqCst) {
+                self.emit_log("[obs] Write failed — marking OBS WebSocket disconnected.");
+                self.notify_state(false, "OBS Offline");
+            }
             return ObsWsResponse {
                 ok: false,
                 comment: "Failed to write to OBS WebSocket.".to_string(),
@@ -829,5 +850,11 @@ mod tests {
         let zoomed = ObsCropMath::compute_crop(1920, 1200, 2.0, 0.0, 0.0, 0, 0, 0, 0);
         assert_eq!(zoomed.left + zoomed.right, 960);
         assert_eq!(zoomed.top + zoomed.bottom, 600);
+    }
+
+    #[test]
+    fn conn_gen_guard_prevents_stale_reader_disconnect() {
+        assert!(!should_clear_connected(2, 1));
+        assert!(should_clear_connected(2, 2));
     }
 }

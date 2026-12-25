@@ -534,10 +534,6 @@ fn sanitize_hex_bg(raw: &str) -> String {
     }
 }
 
-pub fn is_newer_semver(current: &str, latest: &str) -> bool {
-    app_updater::is_newer_semver(current, latest)
-}
-
 fn capture_device_profile(s: &StudioSettings) -> DeviceProfile {
     DeviceProfile {
         camera_facing: s.camera_facing.clone(),
@@ -4055,10 +4051,10 @@ mod tests {
 
     #[test]
     fn is_newer_semver_compares_tags_accurately() {
-        assert!(is_newer_semver("1.0.1", "v1.0.2"));
-        assert!(is_newer_semver("1.0.1", "v1.1.0"));
-        assert!(is_newer_semver("1.0.1", "2.0.0"));
-        assert!(!is_newer_semver("1.0.1", "v1.0.1"));
-        assert!(!is_newer_semver("1.0.1", "v1.0.0"));
+        assert!(app_updater::is_newer_semver("1.0.1", "v1.0.2"));
+        assert!(app_updater::is_newer_semver("1.0.1", "v1.1.0"));
+        assert!(app_updater::is_newer_semver("1.0.1", "2.0.0"));
+        assert!(!app_updater::is_newer_semver("1.0.1", "v1.0.1"));
+        assert!(!app_updater::is_newer_semver("1.0.1", "v1.0.0"));
     }
 }

@@ -1,6 +1,6 @@
 use crate::models::{CameraInfo, CameraSizeEntry, SizingMode, StudioSettings, TorchMode};
 use chrono::{DateTime, Local};
-use regex::Regex;
+use regex::{NoExpand, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -174,14 +174,7 @@ pub fn build_scrcpy_command(
                     } else {
                         ar_ratio
                     };
-                    let mut pool: Vec<&CameraSizeEntry> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|c| c.width.max(c.height) <= 1920)
-                        .collect();
-                    if pool.is_empty() {
-                        pool = candidates.clone();
-                    }
+                    let pool: Vec<&CameraSizeEntry> = candidates.clone();
 
                     let native_match = pool
                         .iter()
@@ -514,8 +507,9 @@ pub fn build_scrcpy_command(
         if let Ok(wy) = s.window_y.trim().parse::<i32>() {
             args.push(format!("--window-y={wy}"));
         }
-        if !s.render_driver.trim().is_empty() {
-            args.push(format!("--render-driver={}", s.render_driver.trim()));
+        let rd = s.render_driver.trim();
+        if !rd.is_empty() && !rd.eq_ignore_ascii_case("auto") {
+            args.push(format!("--render-driver={rd}"));
         }
         let hex = s.background_color.trim().trim_start_matches('#');
         if !hex.is_empty() {
@@ -1054,17 +1048,14 @@ fn sanitize_filename(raw: &str) -> String {
 }
 
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let lower_hay = haystack.to_lowercase();
-    let lower_needle = needle.to_lowercase();
-    let mut result = String::with_capacity(haystack.len());
-    let mut pos = 0usize;
-    while let Some(found) = lower_hay[pos..].find(&lower_needle) {
-        result.push_str(&haystack[pos..pos + found]);
-        result.push_str(replacement);
-        pos += found + needle.len();
+    if needle.is_empty() {
+        return haystack.to_string();
     }
-    result.push_str(&haystack[pos..]);
-    result
+    let pattern = regex::escape(needle);
+    match RegexBuilder::new(&pattern).case_insensitive(true).build() {
+        Ok(rx) => rx.replace_all(haystack, NoExpand(replacement)).into_owned(),
+        Err(_) => haystack.replace(needle, replacement),
+    }
 }
 
 #[cfg(test)]
@@ -1433,5 +1424,37 @@ mod tests {
         assert_eq!(safe.camera_fps, 0);
         assert!(!safe.h264_high_profile);
         assert_eq!(safe.camera_select_mode, "facing");
+    }
+
+    #[test]
+    fn high_res_presets_emit_explicit_dimensions_and_ignore_auto_render_driver() {
+        let presets = builtin_presets();
+        let p1600 = presets.iter().find(|p| p.id == "youtube-1440p60").unwrap();
+        let p4k = presets.iter().find(|p| p.id == "youtube-4k-uhd").unwrap();
+        let cmd1600 = build_scrcpy_command(&p1600.settings, "scrcpy.exe", ".", 4, None, None);
+        let cmd4k = build_scrcpy_command(&p4k.settings, "scrcpy.exe", ".", 4, None, None);
+        assert!(cmd1600
+            .args
+            .contains(&"--camera-size=2560x1600".to_string()));
+        assert!(cmd4k.args.contains(&"--camera-size=3840x2160".to_string()));
+
+        let auto_rd = StudioSettings {
+            render_driver: "auto".to_string(),
+            ..StudioSettings::default()
+        };
+        let cmd_rd = build_scrcpy_command(&auto_rd, "scrcpy.exe", ".", 4, None, None);
+        assert!(!cmd_rd.args.iter().any(|a| a.starts_with("--render-driver")));
+    }
+
+    #[test]
+    fn replace_case_insensitive_handles_unicode_length_changes_without_panicking() {
+        assert_eq!(
+            replace_case_insensitive("İSTANBUL_{DATE}_cam", "{date}", "2026-12-25"),
+            "İSTANBUL_2026-12-25_cam"
+        );
+        assert_eq!(
+            replace_case_insensitive("straße_ẞ_{TIME}", "{time}", "120000"),
+            "straße_ẞ_120000"
+        );
     }
 }

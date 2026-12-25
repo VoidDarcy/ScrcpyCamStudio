@@ -1461,15 +1461,29 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   font-weight: 600;
 }
 
+.global-toast-host {
+  position: fixed;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1200;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
 .cam-toast {
   padding: 6px 14px;
   border-radius: 999px;
-  background: rgba(12, 12, 18, 0.78);
+  background: rgba(12, 12, 18, 0.82);
   backdrop-filter: blur(16px);
   border: 1px solid rgba(56, 211, 153, 0.5);
   color: #c8f7e4;
   font-size: 12.2px;
   font-weight: 600;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
 }
 
 .cam-app-deck {

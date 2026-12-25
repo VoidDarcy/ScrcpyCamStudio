@@ -717,7 +717,7 @@ pub fn builtin_presets() -> Vec<PresetItem> {
 
     let p2 = StudioSettings {
         preset_slug: "youtube-1600p60".to_string(),
-        camera_sizing_mode: SizingMode::Ar,
+        camera_sizing_mode: SizingMode::Size,
         camera_ar: "16:10".to_string(),
         camera_size: "2560x1600".to_string(),
         camera_fps: 60,
@@ -733,6 +733,7 @@ pub fn builtin_presets() -> Vec<PresetItem> {
 
     let p3 = StudioSettings {
         preset_slug: "youtube-4k-uhd".to_string(),
+        camera_sizing_mode: SizingMode::Size,
         camera_size: "3840x2160".to_string(),
         camera_fps: 30,
         video_codec: "h265".to_string(),

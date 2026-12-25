@@ -69,12 +69,12 @@
             <h3 class="font-display">OBS Facecam 16:10</h3>
             <p>Smooth 60fps matching your 16:10 canvas. Auto-opens OBS and keeps your phone mic muted.</p>
           </button>
-          <button type="button" class="preset-card" data-preset="youtube-high">
+          <button type="button" class="preset-card" data-preset="youtube-1440p60">
             <span class="preset-badge iris">HIGH BITRATE</span>
             <h3 class="font-display">YouTube Studio</h3>
             <p>24 Mbps 16:10 @ 60fps for OBS plus a clean crash-safe MKV camera backup saved locally.</p>
           </button>
-          <button type="button" class="preset-card" data-preset="shorts-vertical">
+          <button type="button" class="preset-card" data-preset="youtube-shorts">
             <span class="preset-badge mint">PORTRAIT 9:16</span>
             <h3 class="font-display">Vertical Shorts</h3>
             <p>Orientation-locked 9:16 portrait framing at 60fps built for Shorts &amp; vertical OBS canvases.</p>
@@ -841,7 +841,7 @@
               <div class="grid-4">
                 <div><span class="field-label">Win W</span><input id="win-w" type="text" value="0" /></div>
                 <div><span class="field-label">Win H</span><input id="win-h" type="text" value="0" /></div>
-                <div><span class="field-label">Render</span><select id="render-driver"><option value="auto">auto</option><option value="direct3d">direct3d</option><option value="opengl">opengl</option><option value="software">software</option></select></div>
+                <div><span class="field-label">Render</span><select id="render-driver"><option value="">auto</option><option value="direct3d11">direct3d11</option><option value="direct3d12">direct3d12</option><option value="vulkan">vulkan</option><option value="opengl">opengl</option><option value="software">software</option></select></div>
                 <div><span class="field-label">Bg Color</span><input id="bg-color" type="text" value="#08080A" /></div>
               </div>
             </div></div></div>
@@ -1366,7 +1366,6 @@
           <span>Camera settings updated</span>
           <button id="btn-cam-apply-now" type="button" class="btn btn-coral btn-sm">Apply Now</button>
         </div>
-        <div id="cam-toast" class="cam-toast hidden"></div>
       </div>
 
       <!-- Bottom Iconic Camera Shutter Deck -->
@@ -1474,6 +1473,9 @@
     </div>
   </div>
 
+  <div class="global-toast-host" aria-live="polite" aria-atomic="true">
+    <div id="cam-toast" class="cam-toast hidden"></div>
+  </div>
   <div id="studio-tooltip" class="studio-tooltip hidden" role="tooltip" aria-hidden="true"></div>
   <script defer src="./app.js"></script>
 </body>

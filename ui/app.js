@@ -4154,7 +4154,8 @@
     $("chk-fullscreen").checked = Boolean(S.fullscreen);
     $("win-w").value = String(S.window_width || 0);
     $("win-h").value = String(S.window_height || 0);
-    $("render-driver").value = S.render_driver || "auto";
+    const rd = (S.render_driver || "").trim().toLowerCase();
+    $("render-driver").value = rd === "auto" ? "" : rd;
     $("bg-color").value = S.background_color || "#08080A";
 
     // Recordings
@@ -5382,11 +5383,7 @@
     const onStartSessionErr = (err) => {
       const msg = String(err || "Could not start camera — see CLI & Logs.");
       showCamToast(msg);
-      const drawer = $("cli-drawer");
-      if (drawer?.classList.contains("hidden")) {
-        drawer.classList.remove("hidden");
-        animateReveal(drawer, "translate3d(0, 12px, 0)", 260);
-      }
+      setCliDrawerOpen(true);
     };
     $("btn-rescan").onclick = () => invoke("scan_devices").catch(() => {});
     $("btn-start-cam-only").onclick = () => invoke("start_session", { skipObs: true }).catch(onStartSessionErr);
@@ -5684,7 +5681,11 @@
     $("chk-fullscreen").onchange = (e) => { S.fullscreen = e.target.checked; commitSettings(true); };
     $("win-w").onchange = (e) => { S.window_width = parseInt(e.target.value || "0", 10) || 0; commitSettings(true); };
     $("win-h").onchange = (e) => { S.window_height = parseInt(e.target.value || "0", 10) || 0; commitSettings(true); };
-    $("render-driver").onchange = (e) => { S.render_driver = e.target.value; commitSettings(true); };
+    $("render-driver").onchange = (e) => {
+      const v = (e.target.value || "").trim().toLowerCase();
+      S.render_driver = v === "auto" ? "" : v;
+      commitSettings(true);
+    };
     $("bg-color").onchange = (e) => { S.background_color = e.target.value; commitSettings(true); };
 
     // Recordings
@@ -5791,11 +5792,13 @@
       try {
         const info = await invoke("check_app_update");
         renderUpdatePill(info);
-        $("shortcut-status").textContent = info.has_update
-          ? info.can_self_update
-            ? `Update available: v${info.latest_version} (current v${info.current_version}) — click 'Update to v${info.latest_version}' for 1-click install.`
-            : `Update available: v${info.latest_version} (current v${info.current_version}). Click the top-bar badge to open GitHub Releases.`
-          : `You are up to date (v${info.current_version}).`;
+        $("shortcut-status").textContent = info.check_error
+          ? `Update check failed: ${info.check_error}`
+          : info.has_update
+            ? info.can_self_update
+              ? `Update available: v${info.latest_version} (current v${info.current_version}) — click 'Update to v${info.latest_version}' for 1-click install.`
+              : `Update available: v${info.latest_version} (current v${info.current_version}). Click the top-bar badge to open GitHub Releases.`
+            : `You are up to date (v${info.current_version}).`;
       } catch (_) {
         $("shortcut-status").textContent = "Could not check GitHub Releases right now.";
       } finally {
