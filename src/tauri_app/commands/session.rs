@@ -55,8 +55,6 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 #[allow(unused_imports)]
 use tokio::sync::{mpsc, Mutex, Notify};
 
-use super::*;
-
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[tauri::command]
 pub async fn bootstrap_state(

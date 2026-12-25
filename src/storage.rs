@@ -249,7 +249,7 @@ pub fn save_config(config: &AppConfig) -> AppResult<()> {
     save_config_to(config, &config_file_path())
 }
 
-pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> AppResult<()> {
+pub(crate) fn write_file_atomic(path: &Path, contents: impl AsRef<[u8]>) -> AppResult<()> {
     static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -267,7 +267,7 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &str) -> AppResult<()> {
     {
         use std::io::Write as _;
         let mut f = fs::File::create(&tmp_path)?;
-        if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
+        if let Err(e) = f.write_all(contents.as_ref()).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
