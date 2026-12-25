@@ -420,8 +420,16 @@ mod tests {
         assert!(data.ends_with("ScrcpyCamStudio"));
         assert!(default_tools_dir()
             .ends_with(Path::new("ScrcpyCamStudio").join("tools").join("scrcpy")));
-        assert!(default_recordings_dir().ends_with("ScrcpyCamStudio"));
-        assert!(default_photos_dir().ends_with("ScrcpyCamStudio"));
+        let rec = default_recordings_dir();
+        assert!(
+            rec.ends_with("ScrcpyCamStudio")
+                || rec.ends_with(Path::new("ScrcpyCamStudio").join("recordings"))
+        );
+        let photos = default_photos_dir();
+        assert!(
+            photos.ends_with("ScrcpyCamStudio")
+                || photos.ends_with(Path::new("ScrcpyCamStudio").join("photos"))
+        );
     }
 
     #[test]

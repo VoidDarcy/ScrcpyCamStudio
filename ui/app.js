@@ -4750,6 +4750,8 @@
   function applyBootstrap(payload) {
     boot = payload;
     S = payload.settings;
+    const verEl = $("lbl-app-version");
+    if (verEl && payload.app_version) verEl.textContent = `v${payload.app_version}`;
     ensureGradeObj();
     if (S.color_grade.custom_lut_path && S.color_grade.custom_lut_path !== gradeCustomLutLoadedPath) {
       gradeCustomLutLoadedPath = S.color_grade.custom_lut_path;
@@ -7097,7 +7099,7 @@
     renderUpdatePill({
       has_update: true,
       can_self_update: true,
-      current_version: "1.1.2",
+      current_version: boot?.app_version || "1.2.0",
       latest_version: "9.9.9",
       release_url: "https://github.com/VoidDarcy/ScrcpyCamStudio/releases",
       install_mode: "setup",

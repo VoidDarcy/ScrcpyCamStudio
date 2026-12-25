@@ -36,6 +36,7 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapPayload {
+    pub app_version: String,
     pub config: AppConfig,
     pub settings: StudioSettings,
     pub binaries: ResolvedBinaries,
@@ -427,6 +428,7 @@ impl InnerState {
         };
 
         BootstrapPayload {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             config: self.config.clone(),
             settings: self.settings.clone(),
             binaries: self.binaries.clone(),

@@ -13,6 +13,7 @@ pub mod platform;
 pub mod process_controller;
 pub mod scrcpy_downloader;
 pub mod storage;
+#[cfg(feature = "tauri-app")]
 pub mod tauri_app;
 pub mod window_mirror;
 pub mod wireless_adb;

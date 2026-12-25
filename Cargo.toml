@@ -1,6 +1,6 @@
 [package]
 name = "scrcpy-cam-studio"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 description = "Native standalone desktop companion for turning an Android phone into a webcam for OBS Studio via scrcpy."
 
@@ -8,8 +8,12 @@ description = "Native standalone desktop companion for turning an Android phone 
 name = "ScrcpyCamStudio"
 path = "src/main.rs"
 
+[features]
+default = ["tauri-app"]
+tauri-app = ["dep:tauri", "dep:rfd", "dep:open", "dep:tauri-build"]
+
 [dependencies]
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", optional = true, features = ["custom-protocol"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "time", "fs", "macros", "net", "io-util"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
@@ -23,8 +27,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 png = "0.17"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 thiserror = "2"
-rfd = "0.15"
-open = "5"
+rfd = { version = "0.15", optional = true }
+open = { version = "5", optional = true }
 dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
@@ -40,7 +44,7 @@ windows = { version = "0.58", features = [
 ] }
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", optional = true, features = [] }
 
 [profile.release]
 opt-level = 3

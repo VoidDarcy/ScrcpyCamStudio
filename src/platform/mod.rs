@@ -133,6 +133,7 @@ pub fn embed_camera_window(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 pub fn align_docked_camera(
     _cam_hwnd: isize,
     _host_hwnd: isize,

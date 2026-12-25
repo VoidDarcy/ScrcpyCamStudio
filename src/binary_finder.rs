@@ -2,7 +2,9 @@ use crate::models::{AppConfig, ResolvedBinaries};
 use crate::platform;
 use crate::storage;
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
@@ -147,7 +149,7 @@ pub fn find_tool(
     exe_name: &str,
     preferred: &str,
     sibling_dir: Option<&Path>,
-    folder_hints: &[&str],
+    #[cfg_attr(not(windows), allow(unused_variables))] folder_hints: &[&str],
 ) -> String {
     if !preferred.trim().is_empty() && Path::new(preferred.trim()).is_file() {
         return preferred.trim().to_string();

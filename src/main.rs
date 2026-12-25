@@ -11,6 +11,7 @@ use scrcpy_cam_studio::parsers;
 use scrcpy_cam_studio::platform;
 use scrcpy_cam_studio::scrcpy_downloader::{self, GitHubAsset, GitHubRelease};
 use scrcpy_cam_studio::storage;
+#[cfg(feature = "tauri-app")]
 use scrcpy_cam_studio::tauri_app;
 use std::process::ExitCode;
 
@@ -82,12 +83,23 @@ fn main() -> ExitCode {
         .find(|w| w[0] == "--verify-tour")
         .map(|w| std::path::PathBuf::from(&w[1]));
 
-    match tauri_app::run(tour_dir) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("Application error: {err}");
-            ExitCode::FAILURE
+    #[cfg(feature = "tauri-app")]
+    {
+        match tauri_app::run(tour_dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("Application error: {err}");
+                ExitCode::FAILURE
+            }
         }
+    }
+    #[cfg(not(feature = "tauri-app"))]
+    {
+        let _ = tour_dir;
+        eprintln!(
+            "This binary was built without the 'tauri-app' GUI feature. Run with --self-test."
+        );
+        ExitCode::FAILURE
     }
 }
 
