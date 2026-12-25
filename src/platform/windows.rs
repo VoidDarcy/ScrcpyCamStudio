@@ -33,11 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetClientRect, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
-    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_WINDOWPOSCHANGED, WNDPROC,
-    WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_THICKFRAME, WS_VISIBLE,
+    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_WINDOWPOSCHANGED, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -211,63 +210,6 @@ pub fn find_camera_window_for_pid(pid: u32) -> Option<DetectedWindowInfo> {
         )
     };
     search.best
-}
-
-struct HideConsoleSearch {
-    target_pid: u32,
-    scrcpy_exe_lower: String,
-    hid_any: bool,
-}
-
-unsafe extern "system" fn enum_hide_console_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let state = &mut *(lparam.0 as *mut HideConsoleSearch);
-    if !IsWindowVisible(hwnd).as_bool() {
-        return BOOL(1);
-    }
-
-    let cls = read_class_name(hwnd);
-    let is_console = cls.eq_ignore_ascii_case("ConsoleWindowClass")
-        || cls.eq_ignore_ascii_case("PseudoConsoleWindow")
-        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS");
-    if !is_console {
-        return BOOL(1);
-    }
-
-    let mut win_pid: u32 = 0;
-    let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut win_pid));
-    let title_lower = read_window_text(hwnd).to_lowercase();
-
-    let matches_pid = win_pid == state.target_pid;
-    let matches_title = !title_lower.is_empty()
-        && (title_lower.contains("scrcpy")
-            || (!state.scrcpy_exe_lower.is_empty()
-                && title_lower.contains(&state.scrcpy_exe_lower)));
-
-    if matches_pid || matches_title {
-        if cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS") {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        state.hid_any = true;
-    }
-
-    BOOL(1)
-}
-
-pub fn hide_console_windows_for_pid(pid: u32, scrcpy_exe_path: &str) -> bool {
-    let mut state = HideConsoleSearch {
-        target_pid: pid,
-        scrcpy_exe_lower: scrcpy_exe_path.to_lowercase(),
-        hid_any: false,
-    };
-    let _ = unsafe {
-        EnumWindows(
-            Some(enum_hide_console_proc),
-            LPARAM((&raw mut state) as isize),
-        )
-    };
-    state.hid_any
 }
 
 pub fn is_window_valid(hwnd: isize) -> bool {
@@ -643,39 +585,6 @@ unsafe extern "system" fn host_dock_wndproc(
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
-}
-
-pub fn keep_docked_camera_above_host(cam_hwnd: isize, host_insert_after: isize) {
-    if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
-        return;
-    }
-    if host_insert_after == cam_hwnd
-        || host_insert_after == (HWND_BOTTOM.0 as isize)
-        || host_insert_after == (HWND_TOPMOST.0 as isize)
-    {
-        return;
-    }
-
-    let cam = HWND(cam_hwnd as *mut _);
-    let mut after = if host_insert_after == (HWND_NOTOPMOST.0 as isize) {
-        HWND_TOP
-    } else {
-        HWND(host_insert_after as *mut _)
-    };
-    if !after.0.is_null() && !unsafe { IsWindow(after).as_bool() } {
-        after = HWND_TOP;
-    }
-    let _ = unsafe {
-        SetWindowPos(
-            cam,
-            after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-    };
 }
 
 pub fn undock_camera_window(cam_hwnd: isize, original_style: isize) {
@@ -1851,7 +1760,6 @@ fn read_class_name(hwnd: HWND) -> String {
     OsString::from_wide(slice).to_string_lossy().into_owned()
 }
 
-#[allow(dead_code)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     std::ffi::OsStr::new(s)
         .encode_wide()

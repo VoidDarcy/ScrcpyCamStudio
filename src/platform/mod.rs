@@ -34,11 +34,10 @@ pub use windows::{
     compute_stage_screen_rect, configure_no_window, configure_process_spawn,
     configure_std_no_window, create_desktop_and_start_menu_shortcuts, embed_camera_window,
     ensure_obs_capturable_style, find_camera_window_for_pid, focus_camera_window,
-    hide_console_windows_for_pid, install_host_dock_hook, is_host_minimized, is_window_valid,
-    keep_docked_camera_above_host, launch_or_focus_obs, minimize_camera_window, post_wm_close,
-    reveal_in_explorer, send_graceful_ctrl_break, send_window_to_background_no_activate,
-    tuck_camera_behind, undock_camera_window, update_existing_shortcuts_icon,
-    update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
+    install_host_dock_hook, is_host_minimized, is_window_valid, launch_or_focus_obs,
+    minimize_camera_window, post_wm_close, reveal_in_explorer, send_graceful_ctrl_break,
+    send_window_to_background_no_activate, tuck_camera_behind, undock_camera_window,
+    update_existing_shortcuts_icon, update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
 };
 
 #[cfg(not(windows))]
@@ -93,11 +92,6 @@ impl OwnedJobObject {
 #[cfg(not(windows))]
 pub fn find_camera_window_for_pid(_pid: u32) -> Option<DetectedWindowInfo> {
     None
-}
-
-#[cfg(not(windows))]
-pub fn hide_console_windows_for_pid(_pid: u32, _scrcpy_exe_path: &str) -> bool {
-    false
 }
 
 #[cfg(not(windows))]
@@ -175,9 +169,6 @@ pub fn align_docked_camera(
     _host_minimized: bool,
 ) {
 }
-
-#[cfg(not(windows))]
-pub fn keep_docked_camera_above_host(_cam_hwnd: isize, _host_insert_after: isize) {}
 
 #[cfg(not(windows))]
 pub fn undock_camera_window(_cam_hwnd: isize, _original_style: isize) {}
