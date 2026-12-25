@@ -34,11 +34,22 @@ pub use windows::{
     compute_stage_screen_rect, configure_no_window, configure_process_spawn,
     configure_std_no_window, create_desktop_and_start_menu_shortcuts, embed_camera_window,
     ensure_obs_capturable_style, find_camera_window_for_pid, focus_camera_window,
-    install_host_dock_hook, is_host_minimized, is_window_valid, launch_or_focus_obs,
-    minimize_camera_window, post_wm_close, reveal_in_explorer, send_graceful_ctrl_break,
-    send_window_to_background_no_activate, tuck_camera_behind, undock_camera_window,
-    update_existing_shortcuts_icon, update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
+    install_host_dock_hook, is_host_minimized, is_window_valid, is_windows_autostart_enabled,
+    launch_or_focus_obs, minimize_camera_window, post_wm_close, reveal_in_explorer,
+    send_graceful_ctrl_break, send_window_to_background_no_activate, set_windows_autostart_enabled,
+    tuck_camera_behind, undock_camera_window, update_existing_shortcuts_icon,
+    update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
 };
+
+#[cfg(not(windows))]
+pub fn is_windows_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_autostart_enabled(_enabled: bool) -> Result<(), String> {
+    Err("Launch at Windows startup is only supported on Windows.".to_string())
+}
 
 #[cfg(not(windows))]
 pub fn configure_no_window(_cmd: &mut tokio::process::Command) {}

@@ -5,7 +5,7 @@ import {
 } from "./modules/state.js";
 import {
   prefersReducedMotion, M3_SPRINGS, animateReveal, animateHiddenToggle,
-  animateCardCascade, stepM3Spring, stepSpring, updateRangeFill,
+  animateCardCascade, stepM3Spring, stepSpring, updateRangeFill, clampFloatingRect,
 } from "./modules/springs.js";
 import {
   CHEVRON_SVG, CHECK_SVG, ICON_PATH_PLAY, ICON_PATH_STOP, ICON_PATH_VIDEOCAM,
@@ -20,7 +20,11 @@ import { createStreamController } from "./modules/webcodecs.js";
 import { createObsController } from "./modules/obs.js";
 import { createMediaController } from "./modules/media.js";
 import { createSettingsController } from "./modules/settings-ui.js";
-import { wireWirelessEvents } from "./modules/wireless.js";
+import {
+  wireWirelessEvents, setMdnsDiscoveryActive, handleMdnsCandidate,
+  handleQrStatus, handleReconnectState, updateTelemetryPill,
+} from "./modules/wireless.js";
+import { createHotkeysShotsController } from "./modules/hotkeys-shots.js";
 
 // Kick off Rust state hydration immediately while HTML/DOM finishes parsing
 const earlyBootPromise = invoke("bootstrap_state");
@@ -31,17 +35,19 @@ const obsCtrl = createObsController({
   commitSettings: (...a) => commitSettings(...a),
 });
 const {
-  debounceObsProGrade, renderObsSources, syncObsOutputButtons,
-  animateFramingTo, debounceObsFraming, debounceObsColor,
+  debounceObsProGrade, renderObsSources, refreshObsScenes, syncObsOutputButtons,
+  handleObsEvent, wireObsExtraControls, animateFramingTo, debounceObsFraming, debounceObsColor,
 } = obsCtrl;
 
 const mediaCtrl = createMediaController({
   syncSettingsUi: (...a) => syncSettingsUi(...a),
+  commitSettings: (...a) => commitSettings(...a),
 });
 const {
   makeOpenFolderRow, renderRecordings, renderPhotos, openPhotoLightbox,
-  closePhotoLightbox, clearCountdown, triggerShutterFlash,
+  closePhotoLightbox, clearCountdown, stopIntervalometer, triggerShutterFlash,
   captureCanvasAsPngBytes, executeCapturePhoto, snapPhotoWithTimer,
+  handleExportProgress, wireMediaExtras,
 } = mediaCtrl;
 
 const settingsCtrl = createSettingsController({
@@ -56,6 +62,7 @@ const {
   renderPhoneHealth, renderUpdatePill, triggerOneClickUpdate, renderSavedLooks,
   reloadCustomLutIfNeeded, populateProbedSizesForActiveCamera,
   populateProbedControls, commitSettings, debounceCommitSettings,
+  syncV12SettingsControls, wireV12SettingsControls,
 } = settingsCtrl;
 
 const streamCtrl = createStreamController({
@@ -65,13 +72,20 @@ const streamCtrl = createStreamController({
   syncSettingsUi: (...a) => syncSettingsUi(...a),
   is3dPhysicallyFanned: (...a) => is3dPhysicallyFanned(...a),
   update3dStackVisuals: (...a) => update3dStackVisuals(...a),
+  onTelemetry: (t) => updateTelemetryPill(t, commitSettings),
 });
 const {
   disconnectMirrorStream, connectMirrorStream, disconnectPhotoStream,
   renderPhotoVideoFrame, ensurePhotoDecoder, connectPhotoStream,
 } = streamCtrl;
 
-const _ctrlKeep = { makeOpenFolderRow, triggerShutterFlash, captureCanvasAsPngBytes, renderPhotoVideoFrame, ensurePhotoDecoder, debounceCommitSettings };
+const hotkeysShotsCtrl = createHotkeysShotsController({
+  animateFramingTo,
+  snapPhotoWithTimer,
+  syncObsOutputButtons,
+});
+
+const _ctrlKeep = { makeOpenFolderRow, refreshObsScenes, triggerShutterFlash, captureCanvasAsPngBytes, renderPhotoVideoFrame, ensurePhotoDecoder, debounceCommitSettings };
 void _ctrlKeep;
 
 let toastTimer = null;
@@ -3296,6 +3310,10 @@ function applySessionState(sess) {
   store.boot.launched_without_obs = Boolean(sess.launched_without_obs);
   if (!sess.is_running || !sess.launched_without_obs) {
     clearCountdown();
+    stopIntervalometer();
+  }
+  if (!sess.is_running) {
+    updateTelemetryPill({ fps: 0, dropped: 0 }, commitSettings);
   }
   $("session-status-text").textContent = sess.status_text || (sess.is_running ? "Live" : "Ready");
   $("tally-pill").classList.toggle("coral-live", sess.is_running);
@@ -3426,6 +3444,9 @@ function applyBootstrap(payload) {
   );
   renderPhoneHealth(payload.phone_health);
   renderSavedLooks(payload.saved_looks || []);
+  hotkeysShotsCtrl.renderFramingShots(payload.config?.named_framing_shots);
+  hotkeysShotsCtrl.syncHotkeyInputs(payload.config?.hotkeys);
+  syncV12SettingsControls();
   const remDev = $("chk-remember-per-device");
   if (remDev) remDev.checked = payload.remember_per_device !== false;
   renderObsSources(payload.obs_sources);
@@ -3480,6 +3501,7 @@ function switchTab(nextTab, opts = {}) {
   }
   const dir = (TAB_ORDER[nextTab] || 0) - (TAB_ORDER[store.activeTab] || 0) >= 0 ? 1 : -1;
   store.activeTab = nextTab;
+  setMdnsDiscoveryActive(nextTab === "settings");
   const shell = $("app-shell");
   if (shell) shell.dataset.activeTab = nextTab;
   document.querySelectorAll("#studio-tab-group .tab-btn").forEach((b) => {
@@ -3937,25 +3959,10 @@ function wireEvents() {
       syncObsOutputButtons(true);
     } catch (_) {}
   };
-  document.querySelectorAll("#framing-shots-row [data-shot]").forEach((b) => {
-    b.onclick = () => {
-      const shot = b.dataset.shot;
-      if (shot === "wide") animateFramingTo(1.0, 0, 0);
-      else if (shot === "medium") animateFramingTo(1.35, 0, 0);
-      else if (shot === "tight") animateFramingTo(1.75, 0, -0.06);
-      else if (shot === "custom") animateFramingTo(customFramingShot.zoom, customFramingShot.panX, customFramingShot.panY);
-    };
-  });
-  $("btn-shot-save").onclick = () => {
-    customFramingShot = {
-      zoom: Number(store.S.live_zoom || 1),
-      panX: Number(store.S.live_pan_x || 0),
-      panY: Number(store.S.live_pan_y || 0),
-    };
-    $("btn-shot-custom").textContent = `Custom ${customFramingShot.zoom.toFixed(2)}x`;
-    $("btn-shot-custom").classList.add("active");
-    showCamToast("Saved custom framing shot");
-  };
+  wireObsExtraControls();
+  hotkeysShotsCtrl.wireHotkeysAndShotsEvents();
+  wireMediaExtras();
+  wireV12SettingsControls();
   $("obs-source-select").onchange = (e) => {
     store.S.obs_target_source = e.target.value;
     commitSettings(true);
@@ -4086,7 +4093,28 @@ function wireEvents() {
   $("chk-remember-per-device").onchange = (e) => {
     invoke("set_remember_per_device", { enabled: e.target.checked }).catch(() => {});
   };
-  wireWirelessEvents();
+  wireWirelessEvents({ commitSettings });
+  window.addEventListener("beforeunload", () => setMdnsDiscoveryActive(false));
+  window.addEventListener("resize", () => clampFloatingRect($("photo-grade-floating-host")));
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    const modalIds = ["confirm-modal", "wifi-qr-modal", "photo-lightbox", "photo-grade-floating-host", "setup-overlay"];
+    const activeModal = modalIds.map((id) => $(id)).find((el) => el && !el.classList.contains("hidden"));
+    if (!activeModal) return;
+    const focusables = Array.from(
+      activeModal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]')
+    ).filter((el) => el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
 
   $("btn-check-updates").onclick = async () => {
     const btn = $("btn-check-updates");
@@ -4806,8 +4834,45 @@ function wireEvents() {
     pad.addEventListener("dblclick", () => {
       const gr = ensureGradeObj();
       gr[`${prefix}_r`] = 0; gr[`${prefix}_g`] = 0; gr[`${prefix}_b`] = 0;
+      pad.setAttribute("aria-valuetext", "0, 0, 0");
       commitSettings(true);
       debounceObsProGrade();
+    });
+    pad.addEventListener("keydown", (e) => {
+      const gr = ensureGradeObj();
+      const step = e.shiftKey ? 0.04 : 0.01;
+      let handled = true;
+      if (e.key === "ArrowRight") {
+        gr[`${prefix}_r`] = Number(Math.min(0.3, (gr[`${prefix}_r`] || 0) + step).toFixed(4));
+        gr[`${prefix}_g`] = Number(Math.max(-0.3, (gr[`${prefix}_g`] || 0) - step * 0.5).toFixed(4));
+        gr[`${prefix}_b`] = Number(Math.max(-0.3, (gr[`${prefix}_b`] || 0) - step * 0.5).toFixed(4));
+      } else if (e.key === "ArrowLeft") {
+        gr[`${prefix}_r`] = Number(Math.max(-0.3, (gr[`${prefix}_r`] || 0) - step).toFixed(4));
+        gr[`${prefix}_g`] = Number(Math.min(0.3, (gr[`${prefix}_g`] || 0) + step * 0.5).toFixed(4));
+        gr[`${prefix}_b`] = Number(Math.min(0.3, (gr[`${prefix}_b`] || 0) + step * 0.5).toFixed(4));
+      } else if (e.key === "ArrowUp") {
+        gr[`${prefix}_g`] = Number(Math.min(0.3, (gr[`${prefix}_g`] || 0) + step * 0.866).toFixed(4));
+        gr[`${prefix}_b`] = Number(Math.max(-0.3, (gr[`${prefix}_b`] || 0) - step * 0.866).toFixed(4));
+      } else if (e.key === "ArrowDown") {
+        gr[`${prefix}_g`] = Number(Math.max(-0.3, (gr[`${prefix}_g`] || 0) - step * 0.866).toFixed(4));
+        gr[`${prefix}_b`] = Number(Math.min(0.3, (gr[`${prefix}_b`] || 0) + step * 0.866).toFixed(4));
+      } else if (e.key === "Backspace" || e.key === "Delete" || e.key === "0") {
+        gr[`${prefix}_r`] = 0; gr[`${prefix}_g`] = 0; gr[`${prefix}_b`] = 0;
+      } else {
+        handled = false;
+      }
+      if (!handled) return;
+      e.preventDefault();
+      if (!gr.pro_mode_enabled) gr.pro_mode_enabled = true;
+      if (gr.bypass) gr.bypass = false;
+      pad.setAttribute(
+        "aria-valuetext",
+        `${Math.round((gr[`${prefix}_r`] || 0) * 100)}, ${Math.round((gr[`${prefix}_g`] || 0) * 100)}, ${Math.round((gr[`${prefix}_b`] || 0) * 100)}`
+      );
+      syncGradeUi();
+      renderPreviewDom();
+      debounceObsProGrade();
+      debounceCommitSettings(true);
     });
   });
 
@@ -4967,6 +5032,12 @@ async function wireBackendEvents() {
       if (installBtn) installBtn.textContent = stage;
       if (status) status.textContent = stage;
     }),
+    listen("studio://obs-event", (e) => handleObsEvent(e.payload)),
+    listen("studio://wifi-mdns-candidate", (e) => handleMdnsCandidate(e.payload)),
+    listen("studio://wifi-qr-status", (e) => handleQrStatus(e.payload)),
+    listen("studio://reconnect-state", (e) => handleReconnectState(e.payload)),
+    listen("studio://export-progress", (e) => handleExportProgress(e.payload)),
+    listen("studio://hotkey-action", (e) => hotkeysShotsCtrl.handleHotkeyAction(e.payload)),
   ]);
 }
 

@@ -371,6 +371,28 @@ pub fn build_scrcpy_command_with_version(
         }
     }
 
+    if (s.camera_zoom - 1.0).abs() > 0.01 && s.camera_zoom.is_finite() {
+        let z = s.camera_zoom.clamp(1.0, 10.0);
+        if eff_ver < (4, 0) {
+            result
+                .warnings
+                .push("Camera zoom (--camera-zoom) requires scrcpy 4.0+.".to_string());
+        } else {
+            args.push(format!("--camera-zoom={z:.2}"));
+        }
+    }
+
+    let hwdec = s.hwdec.trim();
+    if !hwdec.is_empty() && !hwdec.eq_ignore_ascii_case("auto") {
+        if eff_ver < (5, 0) {
+            result
+                .warnings
+                .push("Hardware decoder (--hwdec) requires scrcpy 5.0+.".to_string());
+        } else {
+            args.push(format!("--hwdec={hwdec}"));
+        }
+    }
+
     // 4. Orientation, Flip, Leveling & Crop
     if cap_ori != "0" || s.capture_orientation_lock {
         let ori_val = if s.capture_orientation_lock {
@@ -732,6 +754,8 @@ pub fn settings_require_restart(
         || s.camera_fps != applied.camera_fps
         || s.camera_high_speed != applied.camera_high_speed
         || s.camera_torch_mode != applied.camera_torch_mode
+        || (s.camera_zoom - applied.camera_zoom).abs() > 0.01
+        || s.hwdec != applied.hwdec
         || ori_changed
         || s.capture_orientation_lock != applied.capture_orientation_lock
         || s.display_orientation != applied.display_orientation
@@ -1688,5 +1712,47 @@ mod tests {
         let mut p2 = p1.clone();
         p2.capture_orientation = "flip90".to_string();
         assert!(!settings_require_restart(&p2, Some(&p1), true));
+    }
+
+    #[test]
+    fn zoom_and_hwdec_gating_and_restart_checks() {
+        let base = StudioSettings {
+            camera_zoom: 2.25,
+            hwdec: "d3d11va".to_string(),
+            ..StudioSettings::default()
+        };
+
+        // scrcpy 3 omits both zoom and hwdec
+        let v3 = build_scrcpy_command(&base, "scrcpy.exe", "/tmp", 3, None, None);
+        assert!(!v3.args.iter().any(|a| a.starts_with("--camera-zoom=")));
+        assert!(!v3.args.iter().any(|a| a.starts_with("--hwdec=")));
+
+        // scrcpy 4 includes --camera-zoom but omits --hwdec
+        let v4 = build_scrcpy_command(&base, "scrcpy.exe", "/tmp", 4, None, None);
+        assert!(v4.args.contains(&"--camera-zoom=2.25".to_string()));
+        assert!(!v4.args.iter().any(|a| a.starts_with("--hwdec=")));
+
+        // scrcpy 5 includes both --camera-zoom and --hwdec
+        let v5 = build_scrcpy_command(&base, "scrcpy.exe", "/tmp", 5, None, None);
+        assert!(v5.args.contains(&"--camera-zoom=2.25".to_string()));
+        assert!(v5.args.contains(&"--hwdec=d3d11va".to_string()));
+
+        // zoom=1.0 is default and omitted
+        let mut unit_zoom = base.clone();
+        unit_zoom.camera_zoom = 1.0;
+        let v5_unit = build_scrcpy_command(&unit_zoom, "scrcpy.exe", "/tmp", 5, None, None);
+        assert!(!v5_unit.args.iter().any(|a| a.starts_with("--camera-zoom=")));
+
+        // Both fields trigger restart when running
+        let def = StudioSettings::default();
+        let mut z = def.clone();
+        z.camera_zoom = 1.5;
+        assert!(settings_require_restart(&z, Some(&def), true));
+        assert!(!settings_require_restart(&z, Some(&def), false));
+
+        let mut h = def.clone();
+        h.hwdec = "dxva2".to_string();
+        assert!(settings_require_restart(&h, Some(&def), true));
+        assert!(!settings_require_restart(&h, Some(&def), false));
     }
 }

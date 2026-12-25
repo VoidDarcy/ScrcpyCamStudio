@@ -227,7 +227,53 @@ pub async fn export_graded_recording(
     let lut_path =
         lut_opt.ok_or_else(|| "Could not generate active color grade LUT.".to_string())?;
 
-    match process_controller::export_graded_recording(&ffmpeg, &path, &lut_path).await {
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut g = state.inner.lock().await;
+        if let Some(prev) = g.export_cancel.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let app_prog = app.clone();
+    let path_prog = path.clone();
+    let export_res = process_controller::export_graded_recording_with_progress(
+        &ffmpeg,
+        &path,
+        &lut_path,
+        Arc::clone(&cancel_flag),
+        move |out_seconds, encoder| {
+            let _ = app_prog.emit(
+                "studio://export-progress",
+                &ExportProgressPayload {
+                    path: path_prog.clone(),
+                    out_seconds,
+                    encoder: encoder.to_string(),
+                    done: false,
+                    canceled: false,
+                },
+            );
+        },
+    )
+    .await;
+
+    let was_canceled = cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut g = state.inner.lock().await;
+        g.export_cancel = None;
+    }
+    let _ = app.emit(
+        "studio://export-progress",
+        &ExportProgressPayload {
+            path,
+            out_seconds: 0.0,
+            encoder: String::new(),
+            done: true,
+            canceled: was_canceled,
+        },
+    );
+
+    match export_res {
         Ok(out_path) => {
             let dir = {
                 let mut g = state.inner.lock().await;
@@ -245,11 +291,21 @@ pub async fn export_graded_recording(
         Err(e) => {
             let mut g = state.inner.lock().await;
             let msg = e.to_string();
-            let entry = g.push_log("error", msg.clone());
+            let entry = g.push_log(if was_canceled { "info" } else { "error" }, msg.clone());
             let _ = app.emit("studio://log", &entry);
             Err(msg)
         }
     }
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn cancel_graded_export(state: tauri::State<'_, BackendState>) -> Result<(), String> {
+    let g = state.inner.lock().await;
+    if let Some(ref flag) = g.export_cancel {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]

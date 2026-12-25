@@ -10,7 +10,26 @@ export function createStreamController(deps) {
     syncSettingsUi,
     is3dPhysicallyFanned,
     update3dStackVisuals,
+    onTelemetry,
   } = deps;
+
+  let fpsCount = 0;
+  let fpsDropped = 0;
+  let fpsWindowStart = performance.now();
+
+  function tickTelemetry() {
+    if (!onTelemetry) return;
+    fpsCount += 1;
+    const now = performance.now();
+    const dt = now - fpsWindowStart;
+    if (dt >= 1000) {
+      const fps = (fpsCount * 1000) / dt;
+      onTelemetry({ fps, dropped: fpsDropped });
+      fpsCount = 0;
+      fpsDropped = 0;
+      fpsWindowStart = now;
+    }
+  }
 
 function disconnectMirrorStream() {
   store.mirrorWsUrl = "";
@@ -190,6 +209,7 @@ function renderPhotoVideoFrame(frame) {
         syncSettingsUi();
         update3dStackVisuals();
       }
+      tickTelemetry();
       return;
     }
 
@@ -198,6 +218,7 @@ function renderPhotoVideoFrame(frame) {
       syncSettingsUi();
       update3dStackVisuals();
     }
+    tickTelemetry();
   } finally {
     try {
       frame.close();

@@ -284,7 +284,7 @@ pub(crate) async fn connect_and_sync_obs(
     }
 
     if ok {
-        let _ = commands::sync_obs_pro_grade_inner(Some(app), state, &settings_for_sync).await;
+        let _ = sync_obs_pro_grade_inner(Some(app), state, &settings_for_sync).await;
         let b = settings_for_sync.obs_color_brightness;
         let c = settings_for_sync.obs_color_contrast;
         let s_sat = settings_for_sync.obs_color_saturation;
@@ -340,7 +340,7 @@ pub(crate) fn spawn_obs_autoconnect_retry(app: AppHandle, state: BackendState) {
         for attempt in 0..8 {
             if state.obs_ws.is_connected() {
                 let settings = { state.inner.lock().await.settings.clone() };
-                let _ = commands::sync_obs_pro_grade_inner(Some(&app), &state, &settings).await;
+                let _ = sync_obs_pro_grade_inner(Some(&app), &state, &settings).await;
                 return;
             }
             if attempt > 0 {
@@ -654,8 +654,18 @@ pub(crate) async fn build_photo_capture_payload(
     (width, height): (u32, u32),
     bytes: &[u8],
 ) -> PhotoCapturePayload {
+    let ext = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "png".to_string());
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    };
     let preview_data_url = format!(
-        "data:image/png;base64,{}",
+        "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     );
     let photos_dir = out_path
@@ -675,7 +685,7 @@ pub(crate) async fn build_photo_capture_payload(
         .unwrap_or_else(|| PhotoFileItem {
             name: filename,
             full_path: out_path.to_string_lossy().into_owned(),
-            extension: "png".to_string(),
+            extension: ext,
             width,
             height,
             size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
@@ -706,4 +716,312 @@ pub(crate) fn allowed_open_dirs(state_rec_dir: &str) -> Vec<PathBuf> {
         storage::default_photos_dir(),
         storage::app_data_root(),
     ]
+}
+
+pub(crate) async fn start_session_internal(
+    app: &AppHandle,
+    state: &BackendState,
+    skip_obs: bool,
+) -> Result<(), String> {
+    let (mut s, mut b, rec_dir, cams, v_encs, without_obs) = {
+        let mut g = state.inner.lock().await;
+        if let Some(flag) = g.reconnect_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        g.user_requested_stop = false;
+        g.save_config_quiet();
+        let s = effective_settings_for_device(&g.settings, &g.detected_serial);
+        if s.camera_mode == CameraMode::Photo && !skip_obs && s.auto_open_obs {
+            let err = "Photo Mode only works when launching camera without OBS. Click Start Camera instead.".to_string();
+            let entry = g.push_log("warn", err.clone());
+            let _ = app.emit("studio://log", &entry);
+            return Err(err);
+        }
+        let without_obs = skip_obs || !s.auto_open_obs;
+        let missing_scrcpy = g.binaries.scrcpy_path.trim().is_empty()
+            || !std::path::Path::new(&g.binaries.scrcpy_path).is_file();
+        if missing_scrcpy {
+            g.session_status_text = "Downloading scrcpy...".to_string();
+            let entry = g.push_log(
+                "info",
+                "scrcpy not installed yet — downloading official release automatically...",
+            );
+            let _ = app.emit("studio://log", &entry);
+            let _ = app.emit(
+                "studio://session",
+                &SessionStatePayload {
+                    is_running: false,
+                    is_recording: false,
+                    launched_without_obs: false,
+                    status_text: g.session_status_text.clone(),
+                    has_pending_heavy_changes: false,
+                },
+            );
+        } else {
+            g.launched_without_obs = without_obs;
+            g.live_applied_settings = Some(s.clone());
+            g.has_pending_heavy_changes = false;
+            g.session_status_text = if s.record_enabled {
+                "Starting Rec...".to_string()
+            } else if without_obs && s.camera_mode == CameraMode::Photo {
+                "Starting Photo Cam...".to_string()
+            } else {
+                "Starting...".to_string()
+            };
+        }
+        (
+            s,
+            g.binaries.clone(),
+            g.effective_record_dir(),
+            g.probed_cameras.clone(),
+            g.probed_video_encoders.clone(),
+            without_obs,
+        )
+    };
+
+    if b.scrcpy_path.trim().is_empty() || !std::path::Path::new(&b.scrcpy_path).is_file() {
+        match ensure_scrcpy_downloaded(app, state).await {
+            Ok(new_bins) => {
+                b = new_bins;
+                let mut g = state.inner.lock().await;
+                g.launched_without_obs = without_obs;
+                g.live_applied_settings = Some(s.clone());
+                g.has_pending_heavy_changes = false;
+                g.session_status_text = if s.record_enabled {
+                    "Starting Rec...".to_string()
+                } else if without_obs && s.camera_mode == CameraMode::Photo {
+                    "Starting Photo Cam...".to_string()
+                } else {
+                    "Starting...".to_string()
+                };
+            }
+            Err(err) => {
+                let mut g = state.inner.lock().await;
+                g.launched_without_obs = false;
+                g.session_status_text = "Ready".to_string();
+                let _ = app.emit(
+                    "studio://session",
+                    &SessionStatePayload {
+                        is_running: false,
+                        is_recording: false,
+                        launched_without_obs: false,
+                        status_text: "Ready".to_string(),
+                        has_pending_heavy_changes: false,
+                    },
+                );
+                return Err(err);
+            }
+        }
+    }
+
+    if skip_obs {
+        s.auto_open_obs = false;
+    }
+    let use_photo_stream = without_obs
+        && (s.camera_mode == CameraMode::Photo
+            || (!s.record_enabled && !s.audio_enabled && !s.no_playback));
+    let wireless_target = if s.serial.contains(':') {
+        Some(s.serial.clone())
+    } else {
+        None
+    };
+    {
+        let mut g = state.inner.lock().await;
+        g.last_session_intent = Some(SessionIntent {
+            skip_obs: without_obs,
+            was_photo_stream: use_photo_stream,
+            window_title: s.window_title.clone(),
+            wireless_target,
+        });
+    }
+
+    let start_res = if use_photo_stream {
+        platform::clear_host_dock_lock();
+        state.window_mirror_mgr.stop().await;
+        state.scrcpy_mgr.stop().await;
+        match state
+            .photo_stream_mgr
+            .start_with_encoders(s.clone(), b.clone(), cams.clone(), v_encs.clone())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(photo_err) if s.camera_mode != CameraMode::Photo => {
+                let entry = state.inner.lock().await.push_log(
+                    "warn",
+                    format!(
+                        "Direct WebCodecs stream failed ({photo_err}); falling back to native scrcpy tiled mirror..."
+                    ),
+                );
+                let _ = app.emit("studio://log", &entry);
+                let safe_s = command_builder::build_safe_fallback_settings(&s, Some(&cams));
+                state
+                    .scrcpy_mgr
+                    .start_with_encoders(safe_s, b, rec_dir, cams, v_encs, true)
+                    .await
+            }
+            Err(photo_err) => Err(photo_err),
+        }
+    } else {
+        state.photo_stream_mgr.stop().await;
+        state.window_mirror_mgr.stop().await;
+        state
+            .scrcpy_mgr
+            .start_with_encoders(s, b, rec_dir, cams, v_encs, skip_obs)
+            .await
+    };
+    if let Err(err) = start_res {
+        let mut g = state.inner.lock().await;
+        g.launched_without_obs = false;
+        g.photo_stream_ws_url.clear();
+        g.mirror_stream_ws_url.clear();
+        g.session_status_text = "Ready".to_string();
+        g.live_applied_settings = None;
+        let entry = g.push_log("error", err.clone());
+        let _ = app.emit("studio://log", &entry);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) async fn stop_session_internal(app: &AppHandle, state: &BackendState) {
+    {
+        let mut g = state.inner.lock().await;
+        g.user_requested_stop = true;
+        g.last_session_intent = None;
+        if let Some(flag) = g.reconnect_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _ = app.emit(
+        "studio://reconnect-state",
+        &ReconnectStatePayload {
+            active: false,
+            attempt: 0,
+            max_attempts: 5,
+            delay_ms: 0,
+            reason: String::new(),
+        },
+    );
+    platform::clear_host_dock_lock();
+    state.window_mirror_mgr.stop().await;
+    state.photo_stream_mgr.stop().await;
+    state.scrcpy_mgr.stop().await;
+}
+
+/// Phase 4 Auto-Reconnect Supervisor: retries unexpected disconnects with
+/// exponential backoff (`1s -> 2s -> 4s -> 8s -> 8s`, max 5 attempts).
+pub(crate) fn spawn_reconnect_supervisor(app: AppHandle, state: BackendState, reason: String) {
+    tauri::async_runtime::spawn(async move {
+        let (intent, adb_path, cancel_flag) = {
+            let mut g = state.inner.lock().await;
+            if g.user_requested_stop || g.tour_dir.is_some() || g.reconnect_cancel.is_some() {
+                return;
+            }
+            let Some(intent) = g.last_session_intent.clone() else {
+                return;
+            };
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            g.reconnect_cancel = Some(Arc::clone(&flag));
+            (intent, g.binaries.adb_path.clone(), flag)
+        };
+
+        let max_attempts: u32 = 5;
+        let mut attempt: u32 = 0;
+        while let Some(delay_ms) = wireless_adb::next_reconnect_delay_ms(attempt) {
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let display_attempt = attempt + 1;
+            let _ = app.emit(
+                "studio://reconnect-state",
+                &ReconnectStatePayload {
+                    active: true,
+                    attempt: display_attempt,
+                    max_attempts,
+                    delay_ms,
+                    reason: reason.clone(),
+                },
+            );
+            let entry = state.inner.lock().await.push_log(
+                "warn",
+                format!(
+                    "Stream dropped ({reason}). Reconnecting ({display_attempt}/{max_attempts}) in {}s...",
+                    delay_ms / 1000
+                ),
+            );
+            let _ = app.emit("studio://log", &entry);
+
+            let mut waited_ms: u64 = 0;
+            while waited_ms < delay_ms {
+                if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                waited_ms += 200;
+            }
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+
+            {
+                let g = state.inner.lock().await;
+                if g.user_requested_stop || g.is_running {
+                    break;
+                }
+            }
+
+            if let Some(ref target) = intent.wireless_target {
+                if !adb_path.trim().is_empty() {
+                    let _ = wireless_adb::connect_device(&adb_path, target).await;
+                }
+            }
+            {
+                let mut g = state.inner.lock().await;
+                if !intent.window_title.trim().is_empty() {
+                    g.settings.window_title = intent.window_title.clone();
+                }
+            }
+            let _ = intent.was_photo_stream;
+            if start_session_internal(&app, &state, intent.skip_obs)
+                .await
+                .is_ok()
+            {
+                let entry = state.inner.lock().await.push_log(
+                    "success",
+                    format!("Reconnected stream on attempt {display_attempt}/{max_attempts}."),
+                );
+                let _ = app.emit("studio://log", &entry);
+                let mut g = state.inner.lock().await;
+                g.reconnect_cancel = None;
+                drop(g);
+                let _ = app.emit(
+                    "studio://reconnect-state",
+                    &ReconnectStatePayload {
+                        active: false,
+                        attempt: 0,
+                        max_attempts,
+                        delay_ms: 0,
+                        reason: String::new(),
+                    },
+                );
+                return;
+            }
+            attempt += 1;
+        }
+
+        {
+            let mut g = state.inner.lock().await;
+            g.reconnect_cancel = None;
+        }
+        let _ = app.emit(
+            "studio://reconnect-state",
+            &ReconnectStatePayload {
+                active: false,
+                attempt: 0,
+                max_attempts,
+                delay_ms: 0,
+                reason: String::new(),
+            },
+        );
+    });
 }

@@ -26,7 +26,7 @@ flowchart LR
   - Settings UI card (**Wireless ADB — Untethered Studio Phase 1**) with `1-Click USB → Wi-Fi`, `IP:Port`, `6-digit Pair Code`, `Pair`, and `Connect` controls plus live status feedback.
 - **Security Gate:** Zero shell concatenation, no hardcoded LAN IPs, no credentials persisted on disk.
 
-### Phase 2 — Zero-Typing mDNS Auto-Discovery `[NEXT]`
+### Phase 2 — Zero-Typing mDNS Auto-Discovery `[DONE]`
 - **Goal:** Automatically detect Android 11+ phones broadcasting Wireless Debugging on the local LAN so users never type an IP address or port.
 - **Planned Files:** `src/wireless_adb.rs`, `Cargo.toml` (lightweight mDNS crate such as `mdns-sd`), `src/tauri_app.rs`.
 - **Steps:**
@@ -35,7 +35,7 @@ flowchart LR
   3. Let the user click a discovered phone to prefill `#input-wifi-addr` and jump directly to the 6-digit code prompt.
 - **Verification:** Confirm zero outbound/multicast traffic when Settings is closed, and confirm discovered endpoints pass `validate_host_port`.
 
-### Phase 3 — Native SVG QR Code Pairing `[PLANNED]`
+### Phase 3 — Native SVG QR Code Pairing `[DONE]`
 - **Goal:** Match Android Studio's scan-to-pair flow: user scans a crisp OLED QR code from *Developer options → Wireless debugging → Pair device with QR code*.
 - **Planned Files:** `src/wireless_adb.rs`, `ui/index.html`, `ui/styles.css`, `ui/app.js`.
 - **Steps:**
@@ -44,7 +44,7 @@ flowchart LR
   3. Listen for the matching `_adb-tls-pairing._tcp.local.` announcement from Phase 2, automatically run `adb pair <ip>:<port> <pass>`, then wait for `_adb-tls-connect._tcp.local.` and run `adb connect`.
   4. Expire QR sessions after 120s and clear pairing tokens from memory immediately on success, cancel, or close.
 
-### Phase 4 — Seamless Auto-Reconnect Supervisor `[PLANNED]`
+### Phase 4 — Seamless Auto-Reconnect Supervisor `[DONE]`
 - **Goal:** Survive brief USB bumps or Wi-Fi roaming without forcing manual relaunch, losing OBS window capture lock, or blanking the Photo viewfinder.
 - **Planned Files:** `src/process_controller.rs`, `src/photo_stream.rs`, `src/tauri_app.rs`, `ui/app.js`.
 - **Steps:**
@@ -53,7 +53,7 @@ flowchart LR
   3. Re-establish `adb connect` (if wireless), restart `scrcpy` with the **exact locked OBS window title** (so OBS keeps capturing seamlessly) or restart `photo_stream_mgr` WebSocket.
   4. Surface a subtle amber `"Reconnecting..."` pill in the top bar with a `Cancel` button; preserve last frame in Photo Mode until the first new IDR keyframe arrives.
 
-### Phase 5 — Adaptive Wi-Fi Bitrate & Latency Telemetry `[PLANNED]`
+### Phase 5 — Adaptive Wi-Fi Bitrate & Latency Telemetry `[DONE]`
 - **Goal:** Keep wireless streams rock-solid on congested 2.4/5 GHz routers.
 - **Planned Files:** `src/photo_stream.rs`, `src/command_builder.rs`, `ui/app.js`.
 - **Steps:**

@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod helpers;
+pub mod hotkeys;
 pub mod state;
+pub mod tray;
 
 #[allow(unused_imports)]
 use crate::app_updater::{self, AppUpdateInfo, AppUpdateProgress};
@@ -77,6 +79,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
     let dock_notify = Arc::new(Notify::new());
     let initial_state = InnerState::new(tour_dir);
     let use_custom_icon = initial_state.config.use_preview_as_app_icon;
+    let initial_hotkeys = initial_state.config.hotkeys.clone();
     let inner = Arc::new(Mutex::new(initial_state));
     let backend = BackendState {
         inner,
@@ -90,9 +93,36 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
 
     let backend_setup = backend.clone();
     tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(backend.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
+            if !is_tour_mode {
+                if let Err(err) = tray::init_tray(app) {
+                    let st_tray = backend_setup.clone();
+                    let h_tray = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let entry = st_tray
+                            .inner
+                            .lock()
+                            .await
+                            .push_log("warn", format!("System tray disabled: {err}"));
+                        let _ = h_tray.emit("studio://log", &entry);
+                    });
+                }
+                let hk_warnings = hotkeys::register_all_hotkeys(&handle, &initial_hotkeys);
+                if !hk_warnings.is_empty() {
+                    let st_hk = backend_setup.clone();
+                    let h_hk = handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let entry = st_hk.inner.lock().await.push_log(
+                            "warn",
+                            format!("Global hotkey collision: {}", hk_warnings.join("; ")),
+                        );
+                        let _ = h_hk.emit("studio://log", &entry);
+                    });
+                }
+            }
             let host_hwnd = host_hwnd_from_app(&handle);
             if host_hwnd != 0 {
                 platform::apply_oled_black_titlebar(host_hwnd);
@@ -137,8 +167,9 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                             launched_without_obs,
                             status_text: _,
                         } => {
-                            let payload = {
+                            let (payload, should_reconnect) = {
                                 let mut g = st_sess.inner.lock().await;
+                                let was_running = g.is_running;
                                 g.is_running = running;
                                 g.is_recording = recording;
                                 g.launched_without_obs =
@@ -163,18 +194,32 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                                 } else {
                                     "Ready".to_string()
                                 };
-                                SessionStatePayload {
-                                    is_running: g.is_running,
-                                    is_recording: g.is_recording,
-                                    launched_without_obs: g.launched_without_obs,
-                                    status_text: g.session_status_text.clone(),
-                                    has_pending_heavy_changes: g.has_pending_heavy_changes,
-                                }
+                                let reconnect = was_running
+                                    && !running
+                                    && !g.user_requested_stop
+                                    && g.last_session_intent.is_some();
+                                (
+                                    SessionStatePayload {
+                                        is_running: g.is_running,
+                                        is_recording: g.is_recording,
+                                        launched_without_obs: g.launched_without_obs,
+                                        status_text: g.session_status_text.clone(),
+                                        has_pending_heavy_changes: g.has_pending_heavy_changes,
+                                    },
+                                    reconnect,
+                                )
                             };
                             if !running {
                                 st_sess.window_mirror_mgr.stop().await;
                             }
                             let _ = h_sess.emit("studio://session", &payload);
+                            if should_reconnect {
+                                spawn_reconnect_supervisor(
+                                    h_sess.clone(),
+                                    st_sess.clone(),
+                                    "Camera session ended unexpectedly".to_string(),
+                                );
+                            }
                         }
                         SessionEvent::CameraWindowDetected(Some(info)) => {
                             sync_dock_now(&h_sess, &st_sess).await;
@@ -216,8 +261,9 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                             let _ = h_photo.emit("studio://log", &entry);
                         }
                         PhotoStreamEvent::StateChanged { running, ws_url } => {
-                            let sess_payload = {
+                            let (sess_payload, should_reconnect) = {
                                 let mut g = st_photo.inner.lock().await;
+                                let was_running = g.is_running;
                                 g.is_running = running;
                                 g.is_recording = false;
                                 g.launched_without_obs = running;
@@ -242,13 +288,20 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                                 } else {
                                     "Ready".to_string()
                                 };
-                                SessionStatePayload {
-                                    is_running: g.is_running,
-                                    is_recording: false,
-                                    launched_without_obs: g.launched_without_obs,
-                                    status_text: g.session_status_text.clone(),
-                                    has_pending_heavy_changes: g.has_pending_heavy_changes,
-                                }
+                                let reconnect = was_running
+                                    && !running
+                                    && !g.user_requested_stop
+                                    && g.last_session_intent.is_some();
+                                (
+                                    SessionStatePayload {
+                                        is_running: g.is_running,
+                                        is_recording: false,
+                                        launched_without_obs: g.launched_without_obs,
+                                        status_text: g.session_status_text.clone(),
+                                        has_pending_heavy_changes: g.has_pending_heavy_changes,
+                                    },
+                                    reconnect,
+                                )
                             };
                             let _ = h_photo.emit(
                                 "studio://photo-stream",
@@ -258,6 +311,13 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                                 },
                             );
                             let _ = h_photo.emit("studio://session", &sess_payload);
+                            if should_reconnect {
+                                spawn_reconnect_supervisor(
+                                    h_photo.clone(),
+                                    st_photo.clone(),
+                                    "Direct camera stream dropped".to_string(),
+                                );
+                            }
                         }
                     }
                 }
@@ -310,6 +370,12 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                             };
                             let _ = h_obs.emit("studio://obs", &obs_p);
                             let _ = h_obs.emit("studio://binaries", &bin_p);
+                        }
+                        ObsEvent::RawEvent { event_type, data } => {
+                            let _ = h_obs.emit(
+                                "studio://obs-event",
+                                json!({ "event_type": event_type, "data": data }),
+                            );
                         }
                     }
                 }
@@ -534,10 +600,39 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                         st.dock_notify.notify_one();
                     });
                 }
-                WindowEvent::CloseRequested { .. } => {
+                WindowEvent::CloseRequested { api, .. } => {
+                    let hide_to_tray = tauri::async_runtime::block_on(async {
+                        let g = st.inner.lock().await;
+                        g.config.minimize_to_tray_on_close
+                            && !g.tray_force_quit
+                            && g.tour_dir.is_none()
+                    });
+                    if hide_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        return;
+                    }
                     platform::clear_host_dock_lock();
                     tauri::async_runtime::block_on(async {
-                        st.inner.lock().await.save_config_quiet();
+                        let mut g = st.inner.lock().await;
+                        g.user_requested_stop = true;
+                        if let Some(flag) = g.reconnect_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(flag) = g.export_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(flag) = g.qr_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(mut handle) = g.mdns_handle.take() {
+                            handle.stop();
+                        }
+                        if let Some(mut qr) = g.active_qr.take() {
+                            qr.zeroize();
+                        }
+                        g.save_config_quiet();
+                        drop(g);
                         st.window_mirror_mgr.stop().await;
                         st.photo_stream_mgr.stop().await;
                         st.scrcpy_mgr.stop().await;
@@ -556,6 +651,14 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::settings::apply_preset,
             commands::settings::save_custom_preset,
             commands::settings::delete_custom_preset,
+            commands::settings::save_hotkeys,
+            commands::settings::save_framing_shot,
+            commands::settings::delete_framing_shot,
+            commands::settings::get_windows_autostart,
+            commands::settings::set_windows_autostart,
+            commands::settings::set_minimize_to_tray,
+            commands::settings::export_presets_and_looks,
+            commands::settings::import_presets_and_looks,
             commands::session::scan_devices,
             commands::session::probe_phone_full,
             commands::session::start_session,
@@ -573,11 +676,15 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::obs::obs_apply_aspect_crop,
             commands::obs::obs_apply_framing,
             commands::obs::obs_apply_color,
+            commands::obs::obs_get_scenes,
+            commands::obs::obs_set_current_scene,
+            commands::obs::obs_add_camera_source,
             commands::color::obs_apply_pro_grade,
             commands::color::pick_lut_file,
             commands::color::get_custom_lut_texture,
             commands::color::export_cube_lut,
             commands::color::export_graded_recording,
+            commands::color::cancel_graded_export,
             commands::settings::pick_preview_vector,
             commands::settings::upload_preview_vector_content,
             commands::settings::save_preview_customization,
@@ -609,6 +716,11 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
             commands::wireless::wireless_adb_connect,
             commands::wireless::wireless_adb_disconnect,
             commands::wireless::wireless_adb_enable_usb_wifi,
+            commands::wireless::wireless_mdns_start,
+            commands::wireless::wireless_mdns_stop,
+            commands::wireless::wireless_qr_start,
+            commands::wireless::wireless_qr_cancel,
+            commands::wireless::cancel_reconnect,
             commands::settings::pick_tool_path,
             commands::settings::pick_record_dir,
             commands::settings::auto_detect_tools,

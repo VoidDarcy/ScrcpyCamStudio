@@ -386,6 +386,119 @@ function debounceCommitSettings(saveDisk = false, delayMs = 120) {
 }
 
 
+function syncV12SettingsControls() {
+  const zoomSlider = $("cam-zoom-slider");
+  const zoomLbl = $("lbl-cam-zoom");
+  if (zoomSlider && store.S) {
+    const z = Math.max(1, Math.min(10, Number(store.S.camera_zoom || 1)));
+    zoomSlider.value = String(z);
+    if (zoomLbl) zoomLbl.textContent = `${z.toFixed(1)}×`;
+  }
+  const hwdecSel = $("cam-hwdec-select");
+  if (hwdecSel && store.S) {
+    hwdecSel.value = store.S.hwdec || "";
+    refreshSelect(hwdecSel);
+  }
+  const fmtSel = $("photo-format-select");
+  if (fmtSel && store.S) {
+    fmtSel.value = store.S.photo_format || "png";
+    refreshSelect(fmtSel);
+    $("photo-quality-wrap")?.classList.toggle("hidden", fmtSel.value === "png");
+  }
+  const qualSlider = $("photo-quality-slider");
+  const qualLbl = $("lbl-photo-quality");
+  if (qualSlider && store.S) {
+    const q = Math.max(50, Math.min(100, Number(store.S.photo_quality || 92)));
+    qualSlider.value = String(q);
+    if (qualLbl) qualLbl.textContent = `${q}%`;
+  }
+  const autoAdapt = $("wifi-auto-adapt");
+  if (autoAdapt && store.S) {
+    autoAdapt.checked = Boolean(store.S.auto_adapt_wifi_bitrate);
+  }
+  const trayChk = $("chk-minimize-to-tray");
+  if (trayChk && store.boot?.config) {
+    trayChk.checked = Boolean(store.boot.config.minimize_to_tray_on_close);
+  }
+  const startChk = $("chk-launch-at-startup");
+  if (startChk) {
+    invoke("get_windows_autostart")
+      .then((enabled) => { startChk.checked = Boolean(enabled); })
+      .catch(() => {
+        if (store.boot?.config) startChk.checked = Boolean(store.boot.config.launch_at_startup);
+      });
+  }
+}
+
+function wireV12SettingsControls() {
+  const zoomSlider = $("cam-zoom-slider");
+  const zoomLbl = $("lbl-cam-zoom");
+  if (zoomSlider) {
+    zoomSlider.oninput = (e) => {
+      const z = Math.max(1, Math.min(10, parseFloat(e.target.value || "1") || 1));
+      if (zoomLbl) zoomLbl.textContent = `${z.toFixed(1)}×`;
+      if (store.S) store.S.camera_zoom = Number(z.toFixed(2));
+      debounceCommitSettings(false);
+    };
+    zoomSlider.onchange = () => commitSettings(true);
+  }
+  const hwdecSel = $("cam-hwdec-select");
+  if (hwdecSel) {
+    hwdecSel.onchange = (e) => {
+      if (!store.S) return;
+      store.S.hwdec = e.target.value || "";
+      commitSettings(true);
+    };
+  }
+  const trayChk = $("chk-minimize-to-tray");
+  if (trayChk) {
+    trayChk.onchange = (e) => {
+      invoke("set_minimize_to_tray", { enabled: e.target.checked })
+        .then((val) => {
+          if (store.boot?.config) store.boot.config.minimize_to_tray_on_close = Boolean(val);
+        })
+        .catch(() => {});
+    };
+  }
+  const startChk = $("chk-launch-at-startup");
+  if (startChk) {
+    startChk.onchange = async (e) => {
+      try {
+        const val = await invoke("set_windows_autostart", { enabled: e.target.checked });
+        if (store.boot?.config) store.boot.config.launch_at_startup = Boolean(val);
+      } catch (err) {
+        startChk.checked = !e.target.checked;
+        showCamToast(String(err || "Startup toggle unavailable on this platform"));
+      }
+    };
+  }
+  const expBtn = $("btn-export-bundle");
+  if (expBtn) {
+    expBtn.onclick = async () => {
+      try {
+        const out = await invoke("export_presets_and_looks");
+        if (out) showCamToast("Exported presets, looks & framing shots");
+      } catch (err) {
+        showCamToast(String(err || "Export failed"));
+      }
+    };
+  }
+  const impBtn = $("btn-import-bundle");
+  if (impBtn) {
+    impBtn.onclick = async () => {
+      try {
+        const next = await invoke("import_presets_and_looks");
+        if (next) {
+          applyBootstrap(next);
+          showCamToast("Imported backup successfully");
+        }
+      } catch (err) {
+        showCamToast(String(err || "Import failed"));
+      }
+    };
+  }
+}
+
   return {
     renderDevices,
     renderBinaries,
@@ -401,5 +514,7 @@ function debounceCommitSettings(saveDisk = false, delayMs = 120) {
     populateProbedControls,
     commitSettings,
     debounceCommitSettings,
+    syncV12SettingsControls,
+    wireV12SettingsControls,
   };
 }

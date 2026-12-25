@@ -42,6 +42,7 @@ pub struct CropResult {
 pub enum ObsEvent {
     Log(String),
     ConnectionChanged { connected: bool, label: String },
+    RawEvent { event_type: String, data: Value },
 }
 
 pub struct ObsCropMath;
@@ -358,7 +359,8 @@ impl ObsWsClient {
 
         let mut identify_d = Map::new();
         identify_d.insert("rpcVersion".to_string(), json!(1));
-        identify_d.insert("eventSubscriptions".to_string(), json!(0));
+        // General (1) | Scenes (4) | Outputs (64) | Inputs (128)
+        identify_d.insert("eventSubscriptions".to_string(), json!(1 | 4 | 64 | 128));
 
         if let Some(auth_el) = hello_doc.get("d").and_then(|d| d.get("authentication")) {
             let challenge = auth_el
@@ -414,7 +416,24 @@ impl ObsWsClient {
                 match msg_res {
                     Ok(Message::Text(raw)) => {
                         if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-                            if doc.get("op").and_then(Value::as_i64) != Some(7) {
+                            let op = doc.get("op").and_then(Value::as_i64);
+                            if op == Some(5) {
+                                if let Some(d) = doc.get("d") {
+                                    let event_type = d
+                                        .get("eventType")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    let data = d.get("eventData").cloned().unwrap_or(Value::Null);
+                                    if !event_type.is_empty() {
+                                        let _ = client_clone
+                                            .events_tx
+                                            .send(ObsEvent::RawEvent { event_type, data });
+                                    }
+                                }
+                                continue;
+                            }
+                            if op != Some(7) {
                                 continue;
                             }
                             let Some(d) = doc.get("d") else { continue };
@@ -951,6 +970,104 @@ impl ObsWsClient {
         } else {
             Err(if resp.comment.is_empty() {
                 "OBS Recording toggle failed.".to_string()
+            } else {
+                resp.comment
+            })
+        }
+    }
+
+    pub async fn get_scene_list(&self) -> Result<(String, Vec<String>), String> {
+        let resp = self.send_request("GetSceneList", None, 3000).await;
+        if !resp.ok {
+            return Err(if resp.comment.is_empty() {
+                "Could not fetch OBS scene list.".to_string()
+            } else {
+                resp.comment
+            });
+        }
+        let current = resp
+            .data
+            .get("currentProgramSceneName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let mut scenes = Vec::new();
+        if let Some(arr) = resp.data.get("scenes").and_then(Value::as_array) {
+            for s in arr {
+                if let Some(name) = s.get("sceneName").and_then(Value::as_str) {
+                    scenes.push(name.to_string());
+                }
+            }
+        }
+        scenes.reverse(); // OBS returns bottom-to-top; show top-to-bottom like the UI
+        Ok((current, scenes))
+    }
+
+    pub async fn set_current_program_scene(&self, scene_name: &str) -> Result<(), String> {
+        let mut d = Map::new();
+        d.insert(
+            "sceneName".to_string(),
+            Value::String(scene_name.to_string()),
+        );
+        let resp = self
+            .send_request("SetCurrentProgramScene", Some(Value::Object(d)), 3000)
+            .await;
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(if resp.comment.is_empty() {
+                format!("Could not switch to OBS scene '{scene_name}'.")
+            } else {
+                resp.comment
+            })
+        }
+    }
+
+    /// Creates a Windows Graphics Capture `window_capture` source (`method: 2`) in the given
+    /// (or current active) scene targeting `window_title` (e.g. `ScrcpyCam-OBS`).
+    pub async fn create_camera_window_capture_source(
+        &self,
+        source_name: &str,
+        window_title: &str,
+        scene_name: Option<&str>,
+    ) -> Result<String, String> {
+        let target_scene = match scene_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => self.get_scene_list().await?.0,
+        };
+        if target_scene.is_empty() {
+            return Err("No active OBS scene found.".to_string());
+        }
+        let obs_win = format!("{window_title}:SDL_app:scrcpy.exe");
+        let mut d = Map::new();
+        d.insert("sceneName".to_string(), Value::String(target_scene));
+        d.insert(
+            "inputName".to_string(),
+            Value::String(source_name.to_string()),
+        );
+        d.insert(
+            "inputKind".to_string(),
+            Value::String("window_capture".to_string()),
+        );
+        d.insert(
+            "inputSettings".to_string(),
+            json!({
+                "window": obs_win,
+                "method": 2,
+                "cursor": false,
+                "client_area": true,
+            }),
+        );
+        d.insert("sceneItemEnabled".to_string(), Value::Bool(true));
+
+        let resp = self
+            .send_request("CreateInput", Some(Value::Object(d)), 4000)
+            .await;
+        if resp.ok {
+            Ok(source_name.to_string())
+        } else {
+            Err(if resp.comment.is_empty() {
+                "Failed to add camera Window Capture source to OBS scene.".to_string()
             } else {
                 resp.comment
             })

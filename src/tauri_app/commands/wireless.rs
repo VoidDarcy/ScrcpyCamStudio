@@ -135,3 +135,220 @@ pub async fn wireless_adb_enable_usb_wifi(
     }
     Ok(msg)
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QrPairingPublicPayload {
+    pub service_name: String,
+    pub svg: String,
+    pub expires_in_sec: u64,
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn wireless_mdns_start(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<(), String> {
+    let mut g = state.inner.lock().await;
+    if g.mdns_handle.is_some() {
+        return Ok(());
+    }
+    let h = app.clone();
+    let handle = wireless_adb::start_mdns_browser(move |cand| {
+        let _ = h.emit("studio://wifi-mdns-candidate", &cand);
+    })?;
+    g.mdns_handle = Some(handle);
+    Ok(())
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn wireless_mdns_stop(state: tauri::State<'_, BackendState>) -> Result<(), String> {
+    let mut g = state.inner.lock().await;
+    if let Some(mut handle) = g.mdns_handle.take() {
+        handle.stop();
+    }
+    Ok(())
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn wireless_qr_start(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<QrPairingPublicPayload, String> {
+    let (adb_path, session, cancel_flag) = {
+        let mut g = state.inner.lock().await;
+        if let Some(old_cancel) = g.qr_cancel.take() {
+            old_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(mut old_qr) = g.active_qr.take() {
+            old_qr.zeroize();
+        }
+        let qr = wireless_adb::QrPairingSession::generate()?;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        g.active_qr = Some(qr.clone());
+        g.qr_cancel = Some(Arc::clone(&cancel));
+        (g.binaries.adb_path.clone(), qr, cancel)
+    };
+
+    let public_payload = QrPairingPublicPayload {
+        service_name: session.service_name.clone(),
+        svg: session.svg.clone(),
+        expires_in_sec: session.expires_in_sec,
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<wireless_adb::WifiCandidate>();
+    let svc_match = session.service_name.clone();
+    let password = session.password.clone();
+    let expires_in = Duration::from_secs(session.expires_in_sec);
+    let mut browser = wireless_adb::start_mdns_browser(move |cand| {
+        let _ = tx.send(cand);
+    })?;
+
+    let app_w = app.clone();
+    let st_w = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = app_w.emit(
+            "studio://wifi-qr-status",
+            json!({ "state": "waiting", "message": "Scan QR code in Android Wireless Debugging..." }),
+        );
+        let deadline = Instant::now() + expires_in;
+        let mut paired_ip: Option<String> = None;
+        let mut pair_attempted = false;
+
+        loop {
+            if cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = app_w.emit(
+                    "studio://wifi-qr-status",
+                    json!({ "state": "canceled", "message": "QR pairing canceled." }),
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = app_w.emit(
+                    "studio://wifi-qr-status",
+                    json!({ "state": "expired", "message": "QR code expired. Generate a new code to try again." }),
+                );
+                break;
+            }
+
+            match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+                Ok(Some(cand)) => {
+                    if !pair_attempted
+                        && cand.kind == "pairing"
+                        && cand.instance_name.contains(&svc_match)
+                    {
+                        pair_attempted = true;
+                        let _ = app_w.emit(
+                            "studio://wifi-qr-status",
+                            json!({ "state": "pairing", "message": format!("Pairing with {}...", cand.host_port) }),
+                        );
+                        match wireless_adb::pair_device_qr(&adb_path, &cand.host_port, &password)
+                            .await
+                        {
+                            Ok(_) => {
+                                paired_ip = cand.host_port.split(':').next().map(str::to_string);
+                                let entry = st_w.inner.lock().await.push_log(
+                                    "success",
+                                    format!("QR paired with {}", cand.host_port),
+                                );
+                                let _ = app_w.emit("studio://log", &entry);
+                                let _ = app_w.emit(
+                                    "studio://wifi-qr-status",
+                                    json!({ "state": "paired", "message": "Paired! Waiting for wireless connect service..." }),
+                                );
+                            }
+                            Err(err) => {
+                                pair_attempted = false;
+                                let _ = app_w.emit(
+                                    "studio://wifi-qr-status",
+                                    json!({ "state": "error", "message": err }),
+                                );
+                            }
+                        }
+                    } else if let Some(ref ip) = paired_ip {
+                        if cand.kind == "connect" && cand.host_port.starts_with(ip.as_str()) {
+                            match wireless_adb::connect_device(&adb_path, &cand.host_port).await {
+                                Ok(msg) => {
+                                    let entry = st_w.inner.lock().await.push_log("success", msg);
+                                    let _ = app_w.emit("studio://log", &entry);
+                                    if let Ok(devs) =
+                                        process_controller::scan_adb_devices(&adb_path).await
+                                    {
+                                        apply_devices_update(&app_w, &st_w, devs, false).await;
+                                    }
+                                    let _ = app_w.emit(
+                                        "studio://wifi-qr-status",
+                                        json!({
+                                            "state": "connected",
+                                            "host_port": cand.host_port,
+                                            "message": format!("Connected wirelessly to {}", cand.host_port),
+                                        }),
+                                    );
+                                    break;
+                                }
+                                Err(err) => {
+                                    let _ = app_w.emit(
+                                        "studio://wifi-qr-status",
+                                        json!({ "state": "error", "message": err }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+
+        browser.stop();
+        let mut g = st_w.inner.lock().await;
+        if let Some(mut qr) = g.active_qr.take() {
+            qr.zeroize();
+        }
+        g.qr_cancel = None;
+    });
+
+    Ok(public_payload)
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn wireless_qr_cancel(state: tauri::State<'_, BackendState>) -> Result<(), String> {
+    let mut g = state.inner.lock().await;
+    if let Some(flag) = g.qr_cancel.take() {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(mut qr) = g.active_qr.take() {
+        qr.zeroize();
+    }
+    Ok(())
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn cancel_reconnect(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<(), String> {
+    let mut g = state.inner.lock().await;
+    g.user_requested_stop = true;
+    g.last_session_intent = None;
+    if let Some(flag) = g.reconnect_cancel.take() {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    drop(g);
+    let _ = app.emit(
+        "studio://reconnect-state",
+        &ReconnectStatePayload {
+            active: false,
+            attempt: 0,
+            max_attempts: 5,
+            delay_ms: 0,
+            reason: String::new(),
+        },
+    );
+    Ok(())
+}

@@ -62,24 +62,23 @@ export function animateCardCascade(container) {
 }
 
 export function stepM3Spring(ax, spec, dt) {
+  if (prefersReducedMotion()) {
+    ax.cur = ax.tgt;
+    ax.vel = 0;
+    return;
+  }
   const c = 2 * spec.zeta * Math.sqrt(spec.k);
   const acc = -spec.k * (ax.cur - ax.tgt) - c * ax.vel;
   ax.vel += acc * dt;
   ax.cur += ax.vel * dt;
 }
 
-// Material 3 Expressive connected-pill spring state for Studio tab bar
-const tabSpring = {
-  x: { cur: 4, vel: 0, tgt: 4 },
-  w: { cur: 140, vel: 0, tgt: 140 },
-  lift: { cur: 0, vel: 0, tgt: 0 },
-  gliding: false,
-  initialized: false,
-  rafId: 0,
-  lastMs: 0,
-};
-
 export function stepSpring(axis, omega, dt, eps) {
+  if (prefersReducedMotion()) {
+    axis.cur = axis.tgt;
+    axis.vel = 0;
+    return false;
+  }
   const diff = axis.cur - axis.tgt;
   if (Math.abs(diff) <= eps && Math.abs(axis.vel) <= eps * 4) {
     axis.cur = axis.tgt;
@@ -101,3 +100,22 @@ export function updateRangeFill(input) {
   input.style.setProperty("--pct", `${Math.max(0, Math.min(100, pct)).toFixed(2)}%`);
 }
 
+export function clampFloatingRect(el, margin = 12) {
+  if (!el || el.classList.contains("hidden")) return;
+  const rect = el.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let left = rect.left;
+  let top = rect.top;
+  if (rect.right > vw - margin) left = Math.max(margin, vw - margin - rect.width);
+  if (rect.bottom > vh - margin) top = Math.max(margin, vh - margin - rect.height);
+  if (left < margin) left = margin;
+  if (top < margin) top = margin;
+  if (Math.abs(left - rect.left) > 1 || Math.abs(top - rect.top) > 1) {
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    el.style.right = "auto";
+    el.style.bottom = "auto";
+  }
+}

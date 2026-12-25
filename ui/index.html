@@ -33,7 +33,7 @@
   </div>
 
   <!-- Single-Page Studio Defaults Screen -->
-  <div id="setup-overlay" class="setup-overlay hidden">
+  <div id="setup-overlay" class="setup-overlay hidden" role="dialog" aria-modal="true" aria-label="Studio Defaults Setup">
     <div class="setup-header">
       <div class="setup-brand font-display">
         <img id="setup-brand-icon" src="./assets/app_icon_512.png" alt="" />
@@ -146,6 +146,18 @@
           <span class="dot amber"></span>
           <span id="lbl-update-pill">Update</span>
         </button>
+        <div id="telemetry-pill" class="status-pill telemetry-pill hidden" title="Live stream telemetry (FPS · bitrate · link)">
+          <span id="telemetry-pill-text">-- fps</span>
+        </div>
+        <div id="reconnect-pill" class="status-pill amber-pill hidden" role="status" aria-live="polite">
+          <span class="dot amber pulse"></span>
+          <span id="reconnect-pill-text">Reconnecting...</span>
+          <button id="btn-cancel-reconnect" type="button" class="pill-inline-btn">Cancel</button>
+        </div>
+        <div id="wifi-jitter-pill" class="status-pill amber-pill hidden" role="status" aria-live="polite">
+          <span>Wi-Fi jitter</span>
+          <button id="btn-wifi-step-down" type="button" class="pill-inline-btn">Step Down Bitrate</button>
+        </div>
       </div>
 
       <!-- Top Notch Mode Switcher (Videos / Photos) on same level -->
@@ -638,6 +650,26 @@
                 <span class="field-label">Probed Video Encoder (optional)</span>
                 <select id="probed-video-encoder" class="hidden"></select>
               </div>
+              <div class="grid-2">
+                <div class="field">
+                  <div class="field-row-header">
+                    <span class="field-label">Camera Zoom <span class="mono-badge">scrcpy 4+</span></span>
+                    <span id="lbl-cam-zoom" class="mono-badge">1.0×</span>
+                  </div>
+                  <input id="cam-zoom-slider" class="coral-slider" type="range" min="1" max="10" step="0.1" value="1" />
+                </div>
+                <div class="field">
+                  <span class="field-label">Hardware Decoder <span class="mono-badge">scrcpy 5+</span></span>
+                  <select id="cam-hwdec-select">
+                    <option value="">Auto</option>
+                    <option value="d3d11va">d3d11va (Windows)</option>
+                    <option value="dxva2">dxva2 (Legacy)</option>
+                    <option value="cuda">cuda (NVIDIA)</option>
+                    <option value="qsv">qsv (Intel)</option>
+                    <option value="software">software</option>
+                  </select>
+                </div>
+              </div>
               <div class="field">
                 <div class="field-row-header">
                   <span class="field-label">Tilt Angle Leveling (&deg;)</span>
@@ -720,11 +752,9 @@
                 </div>
                 <div class="field">
                   <span class="field-label">Quick Framing Shots</span>
-                  <div class="chip-row" id="framing-shots-row">
-                    <button type="button" class="chip" data-shot="wide">Wide 1.0x</button>
-                    <button type="button" class="chip" data-shot="medium">Medium 1.35x</button>
-                    <button type="button" class="chip" data-shot="tight">Tight 1.75x</button>
-                    <button type="button" class="chip" id="btn-shot-custom" data-shot="custom">Custom</button>
+                  <div class="chip-row" id="framing-shots-row"></div>
+                  <div class="input-row" style="margin-top: 8px;">
+                    <input id="input-shot-name" type="text" maxlength="32" placeholder="Name current shot (e.g. Whiteboard)..." />
                     <button type="button" class="btn btn-sm" id="btn-shot-save">Save Shot</button>
                   </div>
                 </div>
@@ -783,6 +813,13 @@
                   <button id="btn-obs-refresh" type="button" class="btn btn-sm">Refresh Sources</button>
                   <button id="btn-obs-vcam-toggle" type="button" class="btn btn-sm btn-obs-out-pill" title="Start or stop OBS Virtual Camera output" disabled>Virtual Cam</button>
                   <button id="btn-obs-rec-toggle" type="button" class="btn btn-sm btn-obs-out-pill" title="Start or stop OBS Studio recording" disabled>OBS Rec</button>
+                </div>
+                <div class="field">
+                  <span class="field-label">Active OBS Scene</span>
+                  <div class="input-row">
+                    <select id="obs-scene-switcher" disabled><option value="">Connect OBS to switch scenes</option></select>
+                    <button id="btn-obs-add-camera" type="button" class="btn btn-sm" disabled title="Create a Windows Graphics Capture source targeting ScrcpyCam-OBS in the active scene">Add Camera to OBS Scene</button>
+                  </div>
                 </div>
                 <div class="field">
                   <span class="field-label">OBS Source to Frame &amp; Grade</span>
@@ -936,6 +973,15 @@
                   <button id="btn-open-rec-file" type="button" class="btn btn-sm" disabled>Show Folder</button>
                   <button id="btn-del-rec" type="button" class="btn btn-sm" disabled>Delete</button>
                 </div>
+                <div id="export-progress-wrap" class="export-progress-wrap hidden" role="status" aria-live="polite">
+                  <div class="card-title-row" style="margin-bottom: 2px;">
+                    <span id="export-progress-label" class="hint">Exporting graded MP4...</span>
+                    <button id="btn-cancel-export" type="button" class="btn btn-sm">Cancel</button>
+                  </div>
+                  <div class="export-progress-track">
+                    <div id="export-progress-bar" class="export-progress-bar"></div>
+                  </div>
+                </div>
               </div>
 
               <div class="glass-card media-card">
@@ -946,7 +992,35 @@
                     <button id="btn-refresh-photos" type="button" class="btn btn-sm">Refresh</button>
                   </div>
                 </div>
+                <div class="gallery-toolbar">
+                  <input id="photo-search-input" type="search" placeholder="Filter photos..." aria-label="Filter photos" />
+                  <select id="photo-sort-select" aria-label="Sort photos">
+                    <option value="newest">Newest</option>
+                    <option value="oldest">Oldest</option>
+                    <option value="size">Largest</option>
+                    <option value="name">Name</option>
+                  </select>
+                </div>
+                <div class="gallery-toolbar">
+                  <select id="photo-format-select" aria-label="Photo save format">
+                    <option value="png">PNG (Lossless)</option>
+                    <option value="jpeg">JPEG</option>
+                    <option value="webp">WebP</option>
+                  </select>
+                  <div id="photo-quality-wrap" class="input-row hidden" style="align-items: center; gap: 6px; flex: 1 1 auto;">
+                    <span class="hint">Quality</span>
+                    <input id="photo-quality-slider" class="coral-slider" type="range" min="50" max="100" step="1" value="92" />
+                    <span id="lbl-photo-quality" class="mono-badge">92%</span>
+                  </div>
+                  <input id="input-photo-interval" type="number" min="1" max="60" value="5" style="width: 60px;" title="Intervalometer seconds (1-60)" aria-label="Interval seconds" />
+                  <button id="btn-photo-interval" type="button" class="btn btn-sm" title="Start or stop intervalometer capture">Interval</button>
+                </div>
                 <div id="photos-list" class="list-well media-list-well"></div>
+                <div class="gallery-pager">
+                  <button id="btn-photo-prev" type="button" class="btn btn-sm" disabled>&larr; Prev</button>
+                  <span id="photo-page-label" class="mono-badge">1 / 1</span>
+                  <button id="btn-photo-next" type="button" class="btn btn-sm" disabled>Next &rarr;</button>
+                </div>
                 <div class="chip-row" style="margin-top: 8px;">
                   <button id="btn-open-photo" type="button" class="btn btn-primary btn-sm" disabled>Open Photo</button>
                   <button id="btn-del-photo" type="button" class="btn btn-sm" disabled>Delete Photo</button>
@@ -1009,10 +1083,13 @@
           <div class="glass-card wireless-adb-card">
             <div class="card-title-row">
               <div>
-                <h2 class="card-title font-display" style="margin-bottom: 2px;">Wireless ADB <span class="mono-badge" style="margin-left: 6px;">Phase 1</span></h2>
-                <p id="wifi-adb-status" class="hint">Untether any Android 11+ phone over Wi-Fi via 1-click USB handoff or 6-digit pairing code.</p>
+                <h2 class="card-title font-display" style="margin-bottom: 2px;">Wireless ADB <span class="mono-badge" style="margin-left: 6px;">Phases 1–5</span></h2>
+                <p id="wifi-adb-status" class="hint">Untether any Android 11+ phone via QR code, mDNS auto-discovery, 1-click USB handoff, or 6-digit pairing code.</p>
               </div>
-              <button id="btn-wifi-usb-handoff" type="button" class="btn btn-primary btn-sm">1-Click USB &rarr; Wi-Fi</button>
+              <div class="chip-row">
+                <button id="btn-wifi-qr" type="button" class="btn btn-sm">Pair via QR</button>
+                <button id="btn-wifi-usb-handoff" type="button" class="btn btn-primary btn-sm">1-Click USB &rarr; Wi-Fi</button>
+              </div>
             </div>
             <div class="wifi-adb-row">
               <input id="input-wifi-addr" type="text" placeholder="IP:port (e.g. 192.168.1.42:5555)" />
@@ -1021,15 +1098,62 @@
               <button id="btn-wifi-connect" type="button" class="btn btn-sm">Connect</button>
               <button id="btn-wifi-disconnect" type="button" class="btn btn-sm">Disconnect</button>
             </div>
+            <div id="wifi-mdns-list" class="chip-row mdns-chip-row hidden" aria-label="Discovered Wi-Fi phones"></div>
+            <label class="toggle-row" style="margin-top: 10px;">
+              <input id="wifi-auto-adapt" type="checkbox" class="toggle-input" />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              <span>Auto-adapt Wi-Fi bitrate on jitter (optional; advisory pill shown by default)</span>
+            </label>
+          </div>
+
+          <div class="glass-card">
+            <div class="card-title-row">
+              <div>
+                <h2 class="card-title font-display" style="margin-bottom: 2px;">Global Hotkeys</h2>
+                <p id="hotkey-status" class="hint">Control camera, shutter, OBS outputs, and framing shots even while Studio is unfocused.</p>
+              </div>
+              <div class="chip-row">
+                <label class="toggle-row">
+                  <input id="hotkey-enabled" type="checkbox" class="toggle-input" checked />
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <span>Enabled</span>
+                </label>
+                <button id="btn-save-hotkeys" type="button" class="btn btn-primary btn-sm">Save Hotkeys</button>
+              </div>
+            </div>
+            <div class="hotkeys-grid">
+              <div><span class="field-label">Start / Stop Camera</span><input id="hk-start-stop" type="text" value="Ctrl+Alt+S" /></div>
+              <div><span class="field-label">Snap Photo</span><input id="hk-snap-photo" type="text" value="Ctrl+Alt+P" /></div>
+              <div><span class="field-label">Toggle OBS Virtual Cam</span><input id="hk-obs-vcam" type="text" value="Ctrl+Alt+V" /></div>
+              <div><span class="field-label">Toggle OBS Record</span><input id="hk-obs-rec" type="text" value="Ctrl+Alt+R" /></div>
+              <div><span class="field-label">Framing Shot 1</span><input id="hk-shot-1" type="text" value="Ctrl+Alt+1" /></div>
+              <div><span class="field-label">Framing Shot 2</span><input id="hk-shot-2" type="text" value="Ctrl+Alt+2" /></div>
+              <div><span class="field-label">Framing Shot 3</span><input id="hk-shot-3" type="text" value="Ctrl+Alt+3" /></div>
+              <div><span class="field-label">Framing Shot 4</span><input id="hk-shot-4" type="text" value="Ctrl+Alt+4" /></div>
+            </div>
           </div>
 
           <div class="glass-card shortcuts-card">
             <div>
-              <h2 class="card-title font-display" style="margin-bottom: 4px;">Windows App Shortcuts &amp; Updates</h2>
-              <p id="shortcut-status" class="hint">Add Scrcpy Cam Studio to Desktop/Start Menu, or check GitHub Releases for newer builds.</p>
+              <h2 class="card-title font-display" style="margin-bottom: 4px;">Desktop Integration, Backup &amp; Updates</h2>
+              <p id="shortcut-status" class="hint">Add Scrcpy Cam Studio to Desktop/Start Menu, configure tray/startup, export backups, or check updates.</p>
+              <div class="chip-row" style="margin-top: 10px; gap: 16px;">
+                <label class="toggle-row">
+                  <input id="chk-minimize-to-tray" type="checkbox" class="toggle-input" />
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <span>Minimize to system tray on close</span>
+                </label>
+                <label class="toggle-row">
+                  <input id="chk-launch-at-startup" type="checkbox" class="toggle-input" />
+                  <span class="toggle-track"><span class="toggle-thumb"></span></span>
+                  <span>Launch at Windows startup</span>
+                </label>
+              </div>
             </div>
             <div class="chip-row">
               <span id="lbl-app-version" class="mono-badge"></span>
+              <button id="btn-export-bundle" type="button" class="btn btn-sm">Export Backup</button>
+              <button id="btn-import-bundle" type="button" class="btn btn-sm">Import Backup</button>
               <button id="btn-check-updates" type="button" class="btn btn-sm">Check Updates</button>
               <button id="btn-install-update" type="button" class="btn btn-primary btn-sm hidden" title="Download, install, and restart automatically (old files cleaned up)">Update Now</button>
               <button id="btn-install-shortcuts" type="button" class="btn btn-primary btn-sm">Add to Desktop &amp; Start Menu</button>
@@ -1187,7 +1311,7 @@
             </div>
             <div class="color-wheels-grid">
               <div class="color-wheel-item">
-                <div id="wheel-lift" class="color-wheel-pad" data-wheel="lift" role="application" aria-label="Shadows Lift Color Wheel">
+                <div id="wheel-lift" class="color-wheel-pad" data-wheel="lift" tabindex="0" role="slider" aria-label="Shadows Lift Color Wheel (Arrow keys to nudge, Backspace to reset)" aria-valuetext="0, 0, 0">
                   <span class="wheel-crosshair"></span>
                   <span id="puck-lift" class="wheel-puck"></span>
                 </div>
@@ -1195,7 +1319,7 @@
                 <span id="lbl-wheel-lift" class="mono-badge">0, 0, 0</span>
               </div>
               <div class="color-wheel-item">
-                <div id="wheel-gamma" class="color-wheel-pad" data-wheel="gamma" role="application" aria-label="Midtones Gamma Color Wheel">
+                <div id="wheel-gamma" class="color-wheel-pad" data-wheel="gamma" tabindex="0" role="slider" aria-label="Midtones Gamma Color Wheel (Arrow keys to nudge, Backspace to reset)" aria-valuetext="0, 0, 0">
                   <span class="wheel-crosshair"></span>
                   <span id="puck-gamma" class="wheel-puck"></span>
                 </div>
@@ -1203,7 +1327,7 @@
                 <span id="lbl-wheel-gamma" class="mono-badge">0, 0, 0</span>
               </div>
               <div class="color-wheel-item">
-                <div id="wheel-gain" class="color-wheel-pad" data-wheel="gain" role="application" aria-label="Highlights Gain Color Wheel">
+                <div id="wheel-gain" class="color-wheel-pad" data-wheel="gain" tabindex="0" role="slider" aria-label="Highlights Gain Color Wheel (Arrow keys to nudge, Backspace to reset)" aria-valuetext="0, 0, 0">
                   <span class="wheel-crosshair"></span>
                   <span id="puck-gain" class="wheel-puck"></span>
                 </div>
@@ -1332,6 +1456,9 @@
             <svg class="icon" viewBox="0 -960 960 960"><path fill="currentColor" d="M390-860q-13 0-21.5-8.5T360-890q0-13 8.5-21.5T390-920h180q13 0 21.5 8.5T600-890q0 13-8.5 21.5T570-860H390Zm111.5 438.5Q510-430 510-443v-170q0-13-8.5-21.5T480-643q-13 0-21.5 8.5T450-613v170q0 13 8.5 21.5T480-413q13 0 21.5-8.5Zm-161 312Q275-138 226-187t-77.5-114.5Q120-367 120-441t28.5-139.5Q177-646 226-695t114.5-77.5Q406-801 480-801q67 0 126 22.5T711-716l30-30q9-9 21-9t21 9q9 9 9 21t-9 21l-30 30q36 40 61.5 97T840-441q0 74-28.5 139.5T734-187q-49 49-114.5 77.5T480-81q-74 0-139.5-28.5Zm352-119Q780-316 780-441t-87.5-212.5Q605-741 480-741t-212.5 87.5Q180-566 180-441t87.5 212.5Q355-141 480-141t212.5-87.5ZM480-440Z"/></svg>
             <span id="cam-timer-label">Timer Off</span>
           </button>
+          <button id="cam-burst-btn" type="button" class="cam-tool-btn" title="Cycle Burst Shot Count (Off, 3, 5, 10)">
+            <span>Burst</span>
+          </button>
         </div>
 
         <div class="cam-ar-strip" id="cam-app-ar-chips" role="group" aria-label="Photo Aspect Ratio">
@@ -1370,6 +1497,7 @@
       <!-- Full Camera Viewfinder (fills entire Photos viewport) -->
       <div id="photo-viewfinder-stage" class="photo-viewfinder-stage">
         <canvas id="photo-live-canvas" class="photo-live-canvas hidden"></canvas>
+        <span id="cam-vf-zoom-label" class="vf-zoom-badge hidden">1.0×</span>
         <div id="photo-live-grid" class="viewfinder-grid live-grid hidden">
           <span class="vf-line v1"></span><span class="vf-line v2"></span>
           <span class="vf-line h1"></span><span class="vf-line h2"></span>
@@ -1438,10 +1566,10 @@
       </div>
 
       <!-- Floating Pro Color Grade Sheet in Photos Mode -->
-      <div id="photo-grade-floating-host" class="photo-grade-floating-host hidden" role="dialog" aria-label="Photo Color Grading"></div>
+      <div id="photo-grade-floating-host" class="photo-grade-floating-host hidden" role="dialog" aria-modal="true" aria-label="Photo Color Grading"></div>
 
       <!-- Full-Resolution Camera Roll Lightbox -->
-      <div id="photo-lightbox" class="photo-lightbox hidden" role="dialog" aria-label="Photo Preview">
+      <div id="photo-lightbox" class="photo-lightbox hidden" role="dialog" aria-modal="true" aria-label="Photo Preview">
         <div class="photo-lightbox-card">
           <div class="photo-lightbox-head">
             <div class="photo-lightbox-meta">
@@ -1501,6 +1629,20 @@
       <div class="chip-row" style="justify-content: flex-end; margin-top: 14px;">
         <button id="btn-confirm-cancel" type="button" class="btn btn-sm">Cancel</button>
         <button id="btn-confirm-ok" type="button" class="btn btn-coral btn-sm">Move to Recycle Bin</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="wifi-qr-modal" class="confirm-modal hidden" role="dialog" aria-modal="true" aria-labelledby="wifi-qr-title">
+    <div class="confirm-modal-card">
+      <div class="card-title-row" style="margin-bottom: 4px;">
+        <h3 id="wifi-qr-title" class="font-display" style="margin: 0;">Pair Phone via QR Code</h3>
+        <span id="wifi-qr-timer" class="mono-badge">120s</span>
+      </div>
+      <p id="wifi-qr-status" class="hint">Scan in Android Developer Options &rarr; Wireless Debugging &rarr; Pair with QR code.</p>
+      <div id="wifi-qr-svg-wrap" class="wifi-qr-svg-wrap"></div>
+      <div class="chip-row" style="justify-content: flex-end;">
+        <button id="btn-wifi-qr-close" type="button" class="btn btn-sm">Cancel</button>
       </div>
     </div>
   </div>

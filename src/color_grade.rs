@@ -622,6 +622,41 @@ pub fn encode_image_with_format(
     }
 }
 
+/// Re-encodes an 8-bit PNG while attaching `Software` and optional preset `Description` `tEXt` metadata.
+pub fn encode_png_with_metadata(
+    png_bytes: &[u8],
+    software: &str,
+    preset_note: &str,
+) -> AppResult<Vec<u8>> {
+    let decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| AppError::Message(format!("PNG decode header failed: {e}")))?;
+    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| AppError::Message(format!("PNG decode frame failed: {e}")))?;
+    let slice = &raw[..info.buffer_size()];
+
+    let mut out = Vec::with_capacity(png_bytes.len() + 128);
+    {
+        let mut enc = png::Encoder::new(&mut out, info.width, info.height);
+        enc.set_color(info.color_type);
+        enc.set_depth(info.bit_depth);
+        let _ = enc.add_text_chunk("Software".to_string(), software.to_string());
+        if !preset_note.trim().is_empty() {
+            let _ = enc.add_text_chunk("Description".to_string(), preset_note.trim().to_string());
+        }
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| AppError::Message(format!("PNG encode header failed: {e}")))?;
+        writer
+            .write_image_data(slice)
+            .map_err(|e| AppError::Message(format!("PNG encode failed: {e}")))?;
+    }
+    Ok(out)
+}
+
 pub fn apply_grade_to_png_bytes(
     png_bytes: &[u8],
     s: &ColorGradeSettings,

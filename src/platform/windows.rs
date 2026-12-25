@@ -1766,3 +1766,98 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .chain(Some(0))
         .collect()
 }
+
+const RUN_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_REG_VALUE: &str = "ScrcpyCamStudio";
+
+pub fn is_windows_autostart_enabled() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let subkey = to_wide_null(RUN_REG_SUBKEY);
+    let value = to_wide_null(RUN_REG_VALUE);
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return false;
+    }
+    let mut data_len: u32 = 0;
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR::from_raw(value.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut data_len),
+        )
+    };
+    let _ = unsafe { RegCloseKey(hkey) };
+    res.is_ok() && data_len > 0
+}
+
+pub fn set_windows_autostart_enabled(enabled: bool) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+
+    let subkey = to_wide_null(RUN_REG_SUBKEY);
+    let value = to_wide_null(RUN_REG_VALUE);
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR::from_raw(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return Err(format!("Could not open HKCU Run registry key: {opened:?}"));
+    }
+
+    let result = if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Could not resolve current executable path: {e}"))?;
+        let quoted = format!("\"{}\"", exe.to_string_lossy());
+        let wide = to_wide_null(&quoted);
+        let bytes: Vec<u8> = wide.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let st = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR::from_raw(value.as_ptr()),
+                0,
+                REG_SZ,
+                Some(&bytes),
+            )
+        };
+        if st.is_ok() {
+            Ok(())
+        } else {
+            Err(format!("Failed writing startup registry value: {st:?}"))
+        }
+    } else {
+        let st = unsafe { RegDeleteValueW(hkey, PCWSTR::from_raw(value.as_ptr())) };
+        if st.is_ok() || st == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("Failed removing startup registry value: {st:?}"))
+        }
+    };
+    let _ = unsafe { RegCloseKey(hkey) };
+    result
+}

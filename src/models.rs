@@ -328,6 +328,30 @@ pub struct StudioSettings {
 
     // Extra
     pub extra_args: String,
+
+    // v1.2.0 Studio Controls
+    #[serde(default = "default_camera_zoom")]
+    pub camera_zoom: f32,
+    #[serde(default)]
+    pub hwdec: String,
+    #[serde(default = "default_photo_format")]
+    pub photo_format: String,
+    #[serde(default = "default_photo_quality")]
+    pub photo_quality: u8,
+    #[serde(default)]
+    pub auto_adapt_wifi_bitrate: bool,
+}
+
+fn default_camera_zoom() -> f32 {
+    1.0
+}
+
+fn default_photo_format() -> String {
+    "png".to_string()
+}
+
+fn default_photo_quality() -> u8 {
+    92
 }
 
 impl Default for StudioSettings {
@@ -412,6 +436,11 @@ impl Default for StudioSettings {
             obs_color_saturation: 0.0,
             color_grade: ColorGradeSettings::default(),
             extra_args: String::new(),
+            camera_zoom: 1.0,
+            hwdec: String::new(),
+            photo_format: "png".to_string(),
+            photo_quality: 92,
+            auto_adapt_wifi_bitrate: false,
         }
     }
 }
@@ -462,6 +491,91 @@ pub struct SavedColorLook {
     pub id: String,
     pub name: String,
     pub grade: ColorGradeSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FramingShot {
+    pub id: String,
+    pub name: String,
+    pub zoom: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+impl Default for FramingShot {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Shot".to_string(),
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+pub fn default_framing_shots() -> Vec<FramingShot> {
+    vec![
+        FramingShot {
+            id: "wide".to_string(),
+            name: "Wide".to_string(),
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        },
+        FramingShot {
+            id: "tight".to_string(),
+            name: "Close-Up".to_string(),
+            zoom: 1.65,
+            pan_x: 0.0,
+            pan_y: -0.1,
+        },
+        FramingShot {
+            id: "left-desk".to_string(),
+            name: "Desk Left".to_string(),
+            zoom: 1.35,
+            pan_x: -0.25,
+            pan_y: 0.0,
+        },
+        FramingShot {
+            id: "right-desk".to_string(),
+            name: "Desk Right".to_string(),
+            zoom: 1.35,
+            pan_x: 0.25,
+            pan_y: 0.0,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub enabled: bool,
+    pub start_stop: String,
+    pub snap_photo: String,
+    pub toggle_obs_vcam: String,
+    pub toggle_obs_record: String,
+    pub shot_1: String,
+    pub shot_2: String,
+    pub shot_3: String,
+    pub shot_4: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            start_stop: "Ctrl+Alt+S".to_string(),
+            snap_photo: "Ctrl+Alt+P".to_string(),
+            toggle_obs_vcam: "Ctrl+Alt+V".to_string(),
+            toggle_obs_record: "Ctrl+Alt+R".to_string(),
+            shot_1: "Ctrl+Alt+1".to_string(),
+            shot_2: "Ctrl+Alt+2".to_string(),
+            shot_3: "Ctrl+Alt+3".to_string(),
+            shot_4: "Ctrl+Alt+4".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -518,6 +632,14 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub remember_per_device: bool,
     pub device_profiles: std::collections::HashMap<String, DeviceProfile>,
+    #[serde(default)]
+    pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default = "default_framing_shots")]
+    pub named_framing_shots: Vec<FramingShot>,
+    #[serde(default)]
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for AppConfig {
@@ -538,6 +660,10 @@ impl Default for AppConfig {
             saved_looks: Vec::new(),
             remember_per_device: true,
             device_profiles: std::collections::HashMap::new(),
+            minimize_to_tray_on_close: false,
+            launch_at_startup: false,
+            named_framing_shots: default_framing_shots(),
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }

@@ -550,3 +550,241 @@ pub async fn clear_logs(state: tauri::State<'_, BackendState>) -> Result<(), Str
     state.inner.lock().await.logs.clear();
     Ok(())
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn save_hotkeys(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+    hotkeys: crate::models::HotkeyConfig,
+) -> Result<Vec<String>, String> {
+    let warnings = super::super::hotkeys::register_all_hotkeys(&app, &hotkeys);
+    let mut g = state.inner.lock().await;
+    g.config.hotkeys = hotkeys;
+    g.save_config_quiet();
+    if warnings.is_empty() {
+        let entry = g.push_log("success", "Updated global hotkeys.");
+        let _ = app.emit("studio://log", &entry);
+    } else {
+        let entry = g.push_log(
+            "warn",
+            format!("Some hotkeys could not register: {}", warnings.join("; ")),
+        );
+        let _ = app.emit("studio://log", &entry);
+    }
+    Ok(warnings)
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn save_framing_shot(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+    shot: crate::models::FramingShot,
+) -> Result<Vec<crate::models::FramingShot>, String> {
+    let name = shot.name.trim();
+    if name.is_empty() {
+        return Err("Enter a name for the framing shot.".to_string());
+    }
+    let clean = crate::models::FramingShot {
+        id: if shot.id.trim().is_empty() {
+            sanitize_look_id(name)
+        } else {
+            sanitize_look_id(&shot.id)
+        },
+        name: name.chars().take(32).collect(),
+        zoom: shot.zoom.clamp(1.0, 4.0),
+        pan_x: shot.pan_x.clamp(-1.0, 1.0),
+        pan_y: shot.pan_y.clamp(-1.0, 1.0),
+    };
+    let mut g = state.inner.lock().await;
+    if let Some(existing) = g
+        .config
+        .named_framing_shots
+        .iter_mut()
+        .find(|s| s.id == clean.id || s.name.eq_ignore_ascii_case(&clean.name))
+    {
+        *existing = clean.clone();
+    } else {
+        if g.config.named_framing_shots.len() >= 16 {
+            return Err("Maximum of 16 saved framing shots reached.".to_string());
+        }
+        g.config.named_framing_shots.push(clean.clone());
+    }
+    g.save_config_quiet();
+    let entry = g.push_log("success", format!("Saved framing shot: {}", clean.name));
+    let _ = app.emit("studio://log", &entry);
+    Ok(g.config.named_framing_shots.clone())
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn delete_framing_shot(
+    state: tauri::State<'_, BackendState>,
+    id: String,
+) -> Result<Vec<crate::models::FramingShot>, String> {
+    let mut g = state.inner.lock().await;
+    g.config.named_framing_shots.retain(|s| s.id != id);
+    g.save_config_quiet();
+    Ok(g.config.named_framing_shots.clone())
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn get_windows_autostart() -> Result<bool, String> {
+    Ok(platform::is_windows_autostart_enabled())
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn set_windows_autostart(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    platform::set_windows_autostart_enabled(enabled)?;
+    let mut g = state.inner.lock().await;
+    g.config.launch_at_startup = enabled;
+    g.save_config_quiet();
+    let entry = g.push_log(
+        "info",
+        if enabled {
+            "Enabled Launch at Windows Startup."
+        } else {
+            "Disabled Launch at Windows Startup."
+        },
+    );
+    let _ = app.emit("studio://log", &entry);
+    Ok(enabled)
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn set_minimize_to_tray(
+    state: tauri::State<'_, BackendState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut g = state.inner.lock().await;
+    g.config.minimize_to_tray_on_close = enabled;
+    g.save_config_quiet();
+    Ok(enabled)
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn export_presets_and_looks(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<Option<String>, String> {
+    let save_path = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_file_name("ScrcpyCamStudio_Backup.json")
+            .add_filter("JSON Backup", &["json"])
+            .save_file()
+    })
+    .await
+    .map_err(|e| format!("Save dialog failed: {e}"))?;
+    let Some(out_path) = save_path else {
+        return Ok(None);
+    };
+    let bundle = {
+        let g = state.inner.lock().await;
+        PresetsAndLooksBundle {
+            version: 1,
+            custom_presets: g.custom_presets.clone(),
+            saved_looks: g.config.saved_looks.clone(),
+            named_framing_shots: g.config.named_framing_shots.clone(),
+        }
+    };
+    let json_bytes = serde_json::to_vec_pretty(&bundle)
+        .map_err(|e| format!("Failed serializing backup bundle: {e}"))?;
+    storage::write_file_atomic(&out_path, &json_bytes)
+        .map_err(|e| format!("Failed writing backup file: {e}"))?;
+    let out_str = out_path.to_string_lossy().into_owned();
+    let entry = state
+        .inner
+        .lock()
+        .await
+        .push_log("success", format!("Exported presets & looks to {out_str}"));
+    let _ = app.emit("studio://log", &entry);
+    Ok(Some(out_str))
+}
+
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[tauri::command]
+pub async fn import_presets_and_looks(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<Option<BootstrapPayload>, String> {
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("JSON Backup", &["json"])
+            .pick_file()
+    })
+    .await
+    .map_err(|e| format!("Open dialog failed: {e}"))?;
+    let Some(path) = picked else {
+        return Ok(None);
+    };
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("Could not read backup metadata: {e}"))?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("Backup JSON exceeds 2 MB safety limit.".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("Could not read backup file: {e}"))?;
+    let bundle: PresetsAndLooksBundle =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid backup JSON format: {e}"))?;
+
+    if bundle.custom_presets.len() > 64
+        || bundle.saved_looks.len() > 64
+        || bundle.named_framing_shots.len() > 64
+    {
+        return Err("Backup exceeds allowed item count limit (max 64 per section).".to_string());
+    }
+
+    let mut g = state.inner.lock().await;
+    for mut p in bundle.custom_presets {
+        p.is_builtin = false;
+        if let Some(ex) = g.custom_presets.iter_mut().find(|x| x.id == p.id) {
+            *ex = p;
+        } else if g.custom_presets.len() < 64 {
+            g.custom_presets.push(p);
+        }
+    }
+    let _ = storage::save_custom_presets(&g.custom_presets);
+    let mut all = builtin_presets();
+    all.extend(g.custom_presets.clone());
+    g.all_presets = all;
+
+    for look in bundle.saved_looks {
+        if let Some(ex) = g
+            .config
+            .saved_looks
+            .iter_mut()
+            .find(|x| x.name.eq_ignore_ascii_case(&look.name))
+        {
+            *ex = look;
+        } else if g.config.saved_looks.len() < 64 {
+            g.config.saved_looks.push(look);
+        }
+    }
+    for shot in bundle.named_framing_shots {
+        if let Some(ex) = g
+            .config
+            .named_framing_shots
+            .iter_mut()
+            .find(|x| x.id == shot.id || x.name.eq_ignore_ascii_case(&shot.name))
+        {
+            *ex = shot;
+        } else if g.config.named_framing_shots.len() < 64 {
+            g.config.named_framing_shots.push(shot);
+        }
+    }
+    g.save_config_quiet();
+    let entry = g.push_log(
+        "success",
+        "Imported presets, color looks, and framing shots.",
+    );
+    let _ = app.emit("studio://log", &entry);
+    Ok(Some(g.to_bootstrap_payload()))
+}

@@ -266,154 +266,16 @@ pub async fn start_session(
     state: tauri::State<'_, BackendState>,
     skip_obs: bool,
 ) -> Result<(), String> {
-    let (mut s, mut b, rec_dir, cams, v_encs, without_obs) = {
-        let mut g = state.inner.lock().await;
-        g.save_config_quiet();
-        let s = effective_settings_for_device(&g.settings, &g.detected_serial);
-        if s.camera_mode == CameraMode::Photo && !skip_obs && s.auto_open_obs {
-            let err = "Photo Mode only works when launching camera without OBS. Click Start Camera instead.".to_string();
-            let entry = g.push_log("warn", err.clone());
-            let _ = app.emit("studio://log", &entry);
-            return Err(err);
-        }
-        let without_obs = skip_obs || !s.auto_open_obs;
-        let missing_scrcpy = g.binaries.scrcpy_path.trim().is_empty()
-            || !std::path::Path::new(&g.binaries.scrcpy_path).is_file();
-        if missing_scrcpy {
-            g.session_status_text = "Downloading scrcpy...".to_string();
-            let entry = g.push_log(
-                "info",
-                "scrcpy not installed yet — downloading official release automatically...",
-            );
-            let _ = app.emit("studio://log", &entry);
-            let _ = app.emit(
-                "studio://session",
-                &SessionStatePayload {
-                    is_running: false,
-                    is_recording: false,
-                    launched_without_obs: false,
-                    status_text: g.session_status_text.clone(),
-                    has_pending_heavy_changes: false,
-                },
-            );
-        } else {
-            g.launched_without_obs = without_obs;
-            g.live_applied_settings = Some(s.clone());
-            g.has_pending_heavy_changes = false;
-            g.session_status_text = if s.record_enabled {
-                "Starting Rec...".to_string()
-            } else if without_obs && s.camera_mode == CameraMode::Photo {
-                "Starting Photo Cam...".to_string()
-            } else {
-                "Starting...".to_string()
-            };
-        }
-        (
-            s,
-            g.binaries.clone(),
-            g.effective_record_dir(),
-            g.probed_cameras.clone(),
-            g.probed_video_encoders.clone(),
-            without_obs,
-        )
-    };
-
-    if b.scrcpy_path.trim().is_empty() || !std::path::Path::new(&b.scrcpy_path).is_file() {
-        match ensure_scrcpy_downloaded(&app, state.inner()).await {
-            Ok(new_bins) => {
-                b = new_bins;
-                let mut g = state.inner.lock().await;
-                g.launched_without_obs = without_obs;
-                g.live_applied_settings = Some(s.clone());
-                g.has_pending_heavy_changes = false;
-                g.session_status_text = if s.record_enabled {
-                    "Starting Rec...".to_string()
-                } else if without_obs && s.camera_mode == CameraMode::Photo {
-                    "Starting Photo Cam...".to_string()
-                } else {
-                    "Starting...".to_string()
-                };
-            }
-            Err(err) => {
-                let mut g = state.inner.lock().await;
-                g.launched_without_obs = false;
-                g.session_status_text = "Ready".to_string();
-                let _ = app.emit(
-                    "studio://session",
-                    &SessionStatePayload {
-                        is_running: false,
-                        is_recording: false,
-                        launched_without_obs: false,
-                        status_text: "Ready".to_string(),
-                        has_pending_heavy_changes: false,
-                    },
-                );
-                return Err(err);
-            }
-        }
-    }
-
-    if skip_obs {
-        s.auto_open_obs = false;
-    }
-    let use_photo_stream = without_obs
-        && (s.camera_mode == CameraMode::Photo
-            || (!s.record_enabled && !s.audio_enabled && !s.no_playback));
-    let start_res = if use_photo_stream {
-        platform::clear_host_dock_lock();
-        state.window_mirror_mgr.stop().await;
-        state.scrcpy_mgr.stop().await;
-        match state
-            .photo_stream_mgr
-            .start_with_encoders(s.clone(), b.clone(), cams.clone(), v_encs.clone())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(photo_err) if s.camera_mode != CameraMode::Photo => {
-                let entry = state.inner.lock().await.push_log(
-                    "warn",
-                    format!(
-                        "Direct WebCodecs stream failed ({photo_err}); falling back to native scrcpy tiled mirror..."
-                    ),
-                );
-                let _ = app.emit("studio://log", &entry);
-                let safe_s = command_builder::build_safe_fallback_settings(&s, Some(&cams));
-                state
-                    .scrcpy_mgr
-                    .start_with_encoders(safe_s, b, rec_dir, cams, v_encs, true)
-                    .await
-            }
-            Err(photo_err) => Err(photo_err),
-        }
-    } else {
-        state.photo_stream_mgr.stop().await;
-        state.window_mirror_mgr.stop().await;
-        state
-            .scrcpy_mgr
-            .start_with_encoders(s, b, rec_dir, cams, v_encs, skip_obs)
-            .await
-    };
-    if let Err(err) = start_res {
-        let mut g = state.inner.lock().await;
-        g.launched_without_obs = false;
-        g.photo_stream_ws_url.clear();
-        g.mirror_stream_ws_url.clear();
-        g.session_status_text = "Ready".to_string();
-        g.live_applied_settings = None;
-        let entry = g.push_log("error", err.clone());
-        let _ = app.emit("studio://log", &entry);
-        return Err(err);
-    }
-    Ok(())
+    start_session_internal(&app, state.inner(), skip_obs).await
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[tauri::command]
-pub async fn stop_session(state: tauri::State<'_, BackendState>) -> Result<(), String> {
-    platform::clear_host_dock_lock();
-    state.window_mirror_mgr.stop().await;
-    state.photo_stream_mgr.stop().await;
-    state.scrcpy_mgr.stop().await;
+pub async fn stop_session(
+    app: AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<(), String> {
+    stop_session_internal(&app, state.inner()).await;
     Ok(())
 }
 
@@ -431,7 +293,7 @@ pub async fn apply_live_changes(
     state.window_mirror_mgr.stop().await;
     state.photo_stream_mgr.stop().await;
     state.scrcpy_mgr.stop().await;
-    start_session(app, state, was_without_obs).await
+    start_session_internal(&app, state.inner(), was_without_obs).await
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]

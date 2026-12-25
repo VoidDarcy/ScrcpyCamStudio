@@ -9,8 +9,8 @@ use crate::command_builder::{self, BuiltCommand};
 #[allow(unused_imports)]
 use crate::models::{
     builtin_presets, AppConfig, CameraInfo, CameraMode, ColorGradeSettings, DeviceInfo,
-    DeviceProfile, EncoderInfo, PhoneHealth, PhotoFileItem, PresetItem, ProbeResult,
-    RecordingFileItem, ResolvedBinaries, SavedColorLook, StudioSettings, WindowMode,
+    DeviceProfile, EncoderInfo, FramingShot, HotkeyConfig, PhoneHealth, PhotoFileItem, PresetItem,
+    ProbeResult, RecordingFileItem, ResolvedBinaries, SavedColorLook, StudioSettings, WindowMode,
 };
 #[allow(unused_imports)]
 use crate::obs_ws::{ObsCropMath, ObsEvent, ObsWsClient};
@@ -201,6 +201,47 @@ pub struct DownloadDonePayload {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconnectStatePayload {
+    pub active: bool,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub delay_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportProgressPayload {
+    pub path: String,
+    pub out_seconds: f64,
+    pub encoder: String,
+    pub done: bool,
+    pub canceled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObsScenesPayload {
+    pub current_scene: String,
+    pub scenes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetsAndLooksBundle {
+    pub version: u32,
+    pub custom_presets: Vec<PresetItem>,
+    pub saved_looks: Vec<SavedColorLook>,
+    pub named_framing_shots: Vec<FramingShot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionIntent {
+    pub skip_obs: bool,
+    pub was_photo_stream: bool,
+    pub window_title: String,
+    pub wireless_target: Option<String>,
+}
+
 pub struct InnerState {
     pub config: AppConfig,
     pub settings: StudioSettings,
@@ -243,6 +284,14 @@ pub struct InnerState {
     pub cached_custom_lut: Option<(String, Arc<CubeLut3D>)>,
     pub phone_health: Option<PhoneHealth>,
     pub tour_dir: Option<PathBuf>,
+    pub user_requested_stop: bool,
+    pub last_session_intent: Option<SessionIntent>,
+    pub mdns_handle: Option<wireless_adb::MdnsBrowserHandle>,
+    pub active_qr: Option<wireless_adb::QrPairingSession>,
+    pub qr_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub reconnect_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub export_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub tray_force_quit: bool,
 }
 
 #[derive(Clone)]
@@ -347,6 +396,14 @@ impl InnerState {
             cached_custom_lut: None,
             phone_health: None,
             tour_dir,
+            user_requested_stop: false,
+            last_session_intent: None,
+            mdns_handle: None,
+            active_qr: None,
+            qr_cancel: None,
+            reconnect_cancel: None,
+            export_cancel: None,
+            tray_force_quit: false,
         }
     }
 
