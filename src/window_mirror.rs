@@ -33,14 +33,59 @@ pub fn encode_rgba_mirror_packet(width: u32, height: u32, rgba: &[u8]) -> Option
     Some(pkt)
 }
 
-fn is_allowed_ws_origin(origin: &str) -> bool {
+pub(crate) fn generate_ws_token() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| format!("Failed to generate secure WebSocket token: {e}"))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+pub(crate) fn is_allowed_ws_origin(origin: &str) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
-    lower.is_empty()
-        || lower == "http://tauri.localhost"
-        || lower == "https://tauri.localhost"
-        || lower == "tauri://localhost"
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://127.0.0.1:")
+    if lower.is_empty() {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    )
+}
+
+pub(crate) fn redact_ws_url(url: &str) -> String {
+    if let Some((base, query)) = url.split_once('?') {
+        let redacted: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if pair.starts_with("token=") {
+                    "token=***".to_string()
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        format!("{base}?{}", redacted.join("&"))
+    } else {
+        url.to_string()
+    }
+}
+
+pub(crate) fn query_token(query: Option<&str>) -> Option<&str> {
+    query?.split('&').find_map(|p| p.strip_prefix("token="))
 }
 
 struct MirrorSession {
@@ -90,7 +135,8 @@ impl WindowMirrorManager {
             .local_addr()
             .map_err(|e| format!("Could not read live mirror port: {e}"))?
             .port();
-        let ws_url = format!("ws://127.0.0.1:{port}");
+        let auth_token = generate_ws_token()?;
+        let ws_url = format!("ws://127.0.0.1:{port}/?token={auth_token}");
 
         let running = Arc::new(AtomicBool::new(true));
         let (frame_tx, frame_rx) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
@@ -133,6 +179,7 @@ impl WindowMirrorManager {
 
         // Loopback WebSocket accept task
         let run_ws = Arc::clone(&running);
+        let expected_tok = auth_token;
         let ws_task = tokio::spawn(async move {
             while run_ws.load(Ordering::SeqCst) {
                 let accept =
@@ -142,8 +189,9 @@ impl WindowMirrorManager {
                 };
                 let client_rx = frame_rx.clone();
                 let client_run = Arc::clone(&run_ws);
+                let tok = expected_tok.clone();
                 tokio::spawn(async move {
-                    serve_mirror_client(stream, client_rx, client_run).await;
+                    serve_mirror_client(stream, client_rx, client_run, tok).await;
                 });
             }
         });
@@ -182,6 +230,7 @@ async fn serve_mirror_client(
     stream: TcpStream,
     mut rx: watch::Receiver<Option<Arc<Vec<u8>>>>,
     running: Arc<AtomicBool>,
+    expected_token: String,
 ) {
     let _ = stream.set_nodelay(true);
     let callback = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
@@ -190,8 +239,11 @@ async fn serve_mirror_client(
             .get("origin")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !is_allowed_ws_origin(origin) {
-            let mut err = ErrorResponse::new(Some("Forbidden WebSocket origin".to_string()));
+        let origin_ok = is_allowed_ws_origin(origin);
+        let token_ok = query_token(req.uri().query())
+            .is_some_and(|t| constant_time_eq(t.as_bytes(), expected_token.as_bytes()));
+        if !origin_ok || !token_ok {
+            let mut err = ErrorResponse::new(Some("Forbidden WebSocket request".to_string()));
             *err.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
             return Err(err);
         }
@@ -245,10 +297,29 @@ mod tests {
     }
 
     #[test]
-    fn origin_check_allows_tauri_and_blocks_external() {
+    fn origin_check_allows_tauri_and_rejects_empty_and_external() {
         assert!(is_allowed_ws_origin("http://tauri.localhost"));
         assert!(is_allowed_ws_origin("https://tauri.localhost"));
-        assert!(is_allowed_ws_origin("http://127.0.0.1:1420"));
+        assert!(is_allowed_ws_origin("tauri://localhost"));
+        assert!(!is_allowed_ws_origin(""));
+        assert!(!is_allowed_ws_origin("   "));
+        assert!(!is_allowed_ws_origin("http://127.0.0.1:1420"));
         assert!(!is_allowed_ws_origin("https://evil.example"));
+    }
+
+    #[test]
+    fn ws_token_constant_time_and_redaction_behave_safely() {
+        let t1 = generate_ws_token().expect("csprng token 1");
+        let t2 = generate_ws_token().expect("csprng token 2");
+        assert_eq!(t1.len(), 32);
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(t1.as_bytes(), t1.as_bytes()));
+        assert!(!constant_time_eq(t1.as_bytes(), t2.as_bytes()));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert_eq!(
+            redact_ws_url("ws://127.0.0.1:54321/?token=deadbeef&v=1"),
+            "ws://127.0.0.1:54321/?token=***&v=1"
+        );
+        assert_eq!(query_token(Some("v=1&token=secret123")), Some("secret123"));
     }
 }

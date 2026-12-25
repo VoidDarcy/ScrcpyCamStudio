@@ -3319,6 +3319,7 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "futures-util",
+ "getrandom 0.2.17",
  "open",
  "png 0.17.16",
  "regex",
@@ -3332,6 +3333,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "trash",
  "windows 0.58.0",
  "zip",
 ]
@@ -4364,6 +4366,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "trash"
+version = "5.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1720ba5e47e99caccf9c4ffa27fff6721ef3739be724bca9f1cff22e6a4e79"
+dependencies = [
+ "jiff 1.1.1",
+ "libc",
+ "log",
+ "objc2",
+ "objc2-foundation",
+ "urlencoding",
+ "windows 0.62.2",
 ]
 
 [[package]]

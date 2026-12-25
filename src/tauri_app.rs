@@ -2751,16 +2751,40 @@ mod commands {
         }
     }
 
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    #[tauri::command]
-    pub async fn open_path(path: String) -> Result<(), String> {
-        open::that(path).map_err(|e| e.to_string())
+    fn allowed_open_dirs(state_rec_dir: &str) -> Vec<PathBuf> {
+        vec![
+            PathBuf::from(state_rec_dir),
+            storage::default_photos_dir(),
+            storage::app_data_root(),
+        ]
     }
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
     #[tauri::command]
-    pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
-        platform::reveal_in_explorer(std::path::Path::new(&path))
+    pub async fn open_path(
+        state: tauri::State<'_, BackendState>,
+        path: String,
+    ) -> Result<(), String> {
+        let rec_dir = { state.inner.lock().await.effective_record_dir() };
+        match storage::validate_open_path(&path, &allowed_open_dirs(&rec_dir))? {
+            storage::OpenTarget::Path(p) => open::that(p).map_err(|e| e.to_string()),
+            storage::OpenTarget::Url(u) => open::that(u).map_err(|e| e.to_string()),
+        }
+    }
+
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    #[tauri::command]
+    pub async fn reveal_in_explorer(
+        state: tauri::State<'_, BackendState>,
+        path: String,
+    ) -> Result<(), String> {
+        let rec_dir = { state.inner.lock().await.effective_record_dir() };
+        match storage::validate_open_path(&path, &allowed_open_dirs(&rec_dir))? {
+            storage::OpenTarget::Path(p) => platform::reveal_in_explorer(&p),
+            storage::OpenTarget::Url(_) => {
+                Err("Cannot reveal a URL in the file manager.".to_string())
+            }
+        }
     }
 
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2784,8 +2808,11 @@ mod commands {
         if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
             return Err("Refused to delete file outside the recordings folder.".to_string());
         }
-        std::fs::remove_file(&canon_file)
-            .map_err(|e| format!("Could not delete recording: {e}"))?;
+        let target = canon_file.clone();
+        tokio::task::spawn_blocking(move || trash::delete(&target))
+            .await
+            .map_err(|e| format!("Delete task failed: {e}"))?
+            .map_err(|e| format!("Could not move recording to Recycle Bin: {e}"))?;
         let list = tokio::task::spawn_blocking(move || storage::list_recordings(&dir))
             .await
             .unwrap_or_default();
@@ -2995,13 +3022,19 @@ mod commands {
     ) -> Result<Vec<PhotoFileItem>, String> {
         let photos_dir = storage::default_photos_dir();
         let target = std::path::PathBuf::from(&path);
-        if let (Ok(canon_dir), Ok(canon_target)) =
-            (photos_dir.canonicalize(), target.canonicalize())
-        {
-            if canon_target.starts_with(&canon_dir) {
-                let _ = std::fs::remove_file(&canon_target);
-            }
+        let canon_dir = photos_dir
+            .canonicalize()
+            .map_err(|e| format!("Could not resolve photos folder: {e}"))?;
+        let canon_target = target
+            .canonicalize()
+            .map_err(|_| "Photo file does not exist.".to_string())?;
+        if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
+            return Err("Refused to delete file outside the photos folder.".to_string());
         }
+        tokio::task::spawn_blocking(move || trash::delete(&canon_target))
+            .await
+            .map_err(|e| format!("Delete task failed: {e}"))?
+            .map_err(|e| format!("Could not move photo to Recycle Bin: {e}"))?;
         let photos = tokio::task::spawn_blocking(move || storage::list_photos(&photos_dir))
             .await
             .unwrap_or_default();

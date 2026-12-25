@@ -267,6 +267,12 @@ pub async fn download_latest_scrcpy(
         Some(h) => Some(h),
         None => fetch_sha256_from_sums(&client, &release.tag_name, &asset.name).await,
     };
+    let expected_hex = expected_sha256.ok_or_else(|| {
+        AppError::Message(format!(
+            "Missing SHA-256 checksum for {}; automatic install refused. Download scrcpy manually from {SCRCPY_LATEST_WEB}",
+            asset.name
+        ))
+    })?;
 
     fs::create_dir_all(&install_dir)?;
     let part_path = install_dir.join(format!("{}.part", asset.name));
@@ -335,16 +341,13 @@ pub async fn download_latest_scrcpy(
         )));
     }
 
-    if let Some(expected_hex) = expected_sha256 {
-        emit("Verifying SHA-256 checksum...", downloaded, total_bytes);
-        let actual_hex = format_hex_lower(&hasher.finalize());
-        if actual_hex != expected_hex {
-            let _ = fs::remove_file(&part_path);
-            return Err(AppError::Message(
-                "scrcpy archive SHA-256 checksum verification failed; download discarded."
-                    .to_string(),
-            ));
-        }
+    emit("Verifying SHA-256 checksum...", downloaded, total_bytes);
+    let actual_hex = format_hex_lower(&hasher.finalize());
+    if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+        let _ = fs::remove_file(&part_path);
+        return Err(AppError::Message(
+            "scrcpy archive SHA-256 checksum verification failed; download discarded.".to_string(),
+        ));
     }
 
     emit("Extracting scrcpy tools...", downloaded, total_bytes);
@@ -380,7 +383,7 @@ pub async fn download_latest_scrcpy(
     })
 }
 
-fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
+fn extract_zip_into_dir(zip_path: &Path, stage_dir: &Path) -> AppResult<()> {
     let file = fs::File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
     if archive.len() > MAX_EXTRACT_FILES {
@@ -451,7 +454,7 @@ fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
             )));
         }
 
-        let out_path = dest_dir.join(rel);
+        let out_path = stage_dir.join(rel);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -468,6 +471,50 @@ fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
         }
     }
 
+    Ok(())
+}
+
+fn extract_zip_safely(zip_path: &Path, dest_dir: &Path) -> AppResult<()> {
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("scrcpy");
+    let stage_dir = dest_dir.with_file_name(format!("{dir_name}.staging.{pid}.{seq}"));
+    let backup_dir = dest_dir.with_file_name(format!("{dir_name}.old.{pid}.{seq}"));
+
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)?;
+
+    if let Err(err) = extract_zip_into_dir(zip_path, &stage_dir) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+
+    let had_dest = dest_dir.exists();
+    if had_dest {
+        let _ = fs::remove_dir_all(&backup_dir);
+        fs::rename(dest_dir, &backup_dir).map_err(|e| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            AppError::Message(format!("Could not prepare existing tools folder swap: {e}"))
+        })?;
+    }
+
+    if let Err(e) = fs::rename(&stage_dir, dest_dir) {
+        if had_dest {
+            let _ = fs::rename(&backup_dir, dest_dir);
+        }
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(AppError::Message(format!(
+            "Could not finalize extracted tools folder: {e}"
+        )));
+    }
+
+    if had_dest {
+        let _ = fs::remove_dir_all(&backup_dir);
+    }
     Ok(())
 }
 
@@ -553,5 +600,25 @@ mod tests {
                 .unwrap(),
             PathBuf::from("scrcpy.exe")
         );
+    }
+
+    #[test]
+    fn extract_zip_safely_preserves_existing_dir_on_corrupt_zip() {
+        let base = std::env::temp_dir().join(format!(
+            "scrcpy_studio_atomic_zip_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dest = base.join("scrcpy");
+        fs::create_dir_all(&dest).unwrap();
+        let sentinel = dest.join("existing.txt");
+        fs::write(&sentinel, b"keep-me").unwrap();
+        let bad_zip = base.join("corrupt.zip");
+        fs::write(&bad_zip, b"not a zip archive").unwrap();
+
+        let res = extract_zip_safely(&bad_zip, &dest);
+        assert!(res.is_err());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep-me");
+        let _ = fs::remove_dir_all(&base);
     }
 }

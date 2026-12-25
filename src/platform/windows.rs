@@ -863,6 +863,94 @@ pub fn launch_or_focus_obs(obs_path: &str, obs_args: &[String]) -> Result<String
     Ok(format!("Launched OBS Studio automatically{args_note}"))
 }
 
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn save_windows_shortcut(
+    lnk_path: &Path,
+    target_exe: &str,
+    work_dir: &str,
+    icon_path: &str,
+    description: &str,
+) -> Result<(), String> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let _com = ComInitGuard::new();
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| format!("Could not create COM ShellLink: {e}"))?;
+
+    let w_exe = to_wide_null(target_exe);
+    let w_dir = to_wide_null(work_dir);
+    let w_icon = to_wide_null(icon_path);
+    let w_desc = to_wide_null(description);
+    let w_lnk = to_wide_null(&lnk_path.to_string_lossy());
+
+    unsafe {
+        link.SetPath(PCWSTR::from_raw(w_exe.as_ptr()))
+            .map_err(|e| format!("IShellLinkW::SetPath failed: {e}"))?;
+        link.SetWorkingDirectory(PCWSTR::from_raw(w_dir.as_ptr()))
+            .map_err(|e| format!("IShellLinkW::SetWorkingDirectory failed: {e}"))?;
+        link.SetIconLocation(PCWSTR::from_raw(w_icon.as_ptr()), 0)
+            .map_err(|e| format!("IShellLinkW::SetIconLocation failed: {e}"))?;
+        link.SetDescription(PCWSTR::from_raw(w_desc.as_ptr()))
+            .map_err(|e| format!("IShellLinkW::SetDescription failed: {e}"))?;
+        let pf: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("Could not query IPersistFile: {e}"))?;
+        pf.Save(PCWSTR::from_raw(w_lnk.as_ptr()), true)
+            .map_err(|e| format!("IPersistFile::Save failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn update_windows_shortcut_icon(lnk_path: &Path, icon_path: &str) -> Result<(), String> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    let _com = ComInitGuard::new();
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| format!("Could not create COM ShellLink: {e}"))?;
+    let w_lnk = to_wide_null(&lnk_path.to_string_lossy());
+    let w_icon = to_wide_null(icon_path);
+
+    unsafe {
+        let pf: IPersistFile = link
+            .cast()
+            .map_err(|e| format!("Could not query IPersistFile: {e}"))?;
+        pf.Load(PCWSTR::from_raw(w_lnk.as_ptr()), STGM(2))
+            .map_err(|e| format!("IPersistFile::Load failed: {e}"))?;
+        link.SetIconLocation(PCWSTR::from_raw(w_icon.as_ptr()), 0)
+            .map_err(|e| format!("IShellLinkW::SetIconLocation failed: {e}"))?;
+        pf.Save(PCWSTR::from_raw(w_lnk.as_ptr()), true)
+            .map_err(|e| format!("IPersistFile::Save failed: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn create_desktop_and_start_menu_shortcuts() -> Result<String, String> {
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Could not determine current executable path: {e}"))?;
@@ -889,57 +977,19 @@ pub fn create_desktop_and_start_menu_shortcuts() -> Result<String, String> {
     let desktop_lnk = desktop_dir.join("Scrcpy Cam Studio.lnk");
     let start_lnk = start_menu_dir.join("Scrcpy Cam Studio.lnk");
 
-    let icon_loc = {
+    let icon_path = {
         let cfg = crate::storage::load_config();
         let custom_ico = crate::storage::custom_app_icon_ico_file();
         if cfg.use_preview_as_app_icon && custom_ico.exists() {
-            format!("{},0", custom_ico.to_string_lossy())
+            custom_ico.to_string_lossy().into_owned()
         } else {
-            format!("{exe_str},0")
+            exe_str.clone()
         }
     };
 
-    let script = r#"
-$sh = New-Object -ComObject WScript.Shell
-foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
-    if (-not [string]::IsNullOrWhiteSpace($p)) {
-        $sc = $sh.CreateShortcut($p)
-        $sc.TargetPath = $env:SCS_EXE
-        $sc.WorkingDirectory = $env:SCS_DIR
-        $sc.IconLocation = $env:SCS_ICON
-        $sc.Description = "Scrcpy Cam Studio - Phone Camera for OBS & YouTube"
-        $sc.Save()
-    }
-}
-"#;
-
-    let mut cmd = Command::new("powershell");
-    configure_std_no_window(&mut cmd);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        script,
-    ])
-    .env("SCS_EXE", &exe_str)
-    .env("SCS_DIR", &work_dir)
-    .env("SCS_ICON", &icon_loc)
-    .env("SCS_LNK_1", desktop_lnk.to_string_lossy().as_ref())
-    .env("SCS_LNK_2", start_lnk.to_string_lossy().as_ref());
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to invoke PowerShell shortcut helper: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Shortcut creation failed.".to_string()
-        } else {
-            err
-        });
-    }
+    let desc = "Scrcpy Cam Studio - Phone Camera for OBS & YouTube";
+    save_windows_shortcut(&desktop_lnk, &exe_str, &work_dir, &icon_path, desc)?;
+    save_windows_shortcut(&start_lnk, &exe_str, &work_dir, &icon_path, desc)?;
 
     Ok("Added to Desktop and Start Menu! Search \"Scrcpy Cam Studio\" in Windows Start, or right-click to Pin to Taskbar.".to_string())
 }
@@ -964,12 +1014,12 @@ pub fn update_existing_shortcuts_icon(ico_path: Option<&Path>) -> Result<usize, 
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Could not determine current executable path: {e}"))?;
     let exe_str = exe_path.to_string_lossy().into_owned();
-    let icon_loc = match ico_path {
+    let icon_path = match ico_path {
         Some(p) if !is_valid_icon_file_path(p) => {
             return Err("Invalid shortcut icon path (expected a regular .ico file).".to_string());
         }
-        Some(p) => format!("{},0", p.to_string_lossy()),
-        None => format!("{exe_str},0"),
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => exe_str,
     };
 
     let mut existing: Vec<std::path::PathBuf> = Vec::new();
@@ -990,68 +1040,13 @@ pub fn update_existing_shortcuts_icon(ico_path: Option<&Path>) -> Result<usize, 
             existing.push(p);
         }
     }
-    if existing.is_empty() {
-        return Ok(0);
-    }
 
-    let script = r#"
-$sh = New-Object -ComObject WScript.Shell
-$updated = 0
-foreach ($p in @($env:SCS_LNK_1, $env:SCS_LNK_2)) {
-    if (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p)) {
-        try {
-            $sc = $sh.CreateShortcut($p)
-            $sc.IconLocation = $env:SCS_ICON
-            $sc.Save()
-            $updated++
-        } catch {
-            # Ignore read-only or protected shortcut files gracefully
+    let mut updated = 0usize;
+    for lnk in &existing {
+        if update_windows_shortcut_icon(lnk, &icon_path).is_ok() {
+            updated += 1;
         }
     }
-}
-Write-Output $updated
-"#;
-    let mut cmd = Command::new("powershell");
-    configure_std_no_window(&mut cmd);
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        script,
-    ])
-    .env("SCS_ICON", &icon_loc)
-    .env(
-        "SCS_LNK_1",
-        existing
-            .first()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    )
-    .env(
-        "SCS_LNK_2",
-        existing
-            .get(1)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    );
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Failed to update shortcut icon: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Shortcut icon update failed.".to_string()
-        } else {
-            err
-        });
-    }
-    let updated = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<usize>()
-        .unwrap_or(0);
     Ok(updated)
 }
 

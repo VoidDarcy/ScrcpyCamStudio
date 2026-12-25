@@ -184,6 +184,64 @@ fn parse_expected_sha256_from_digest(digest: Option<&str>) -> Option<String> {
     }
 }
 
+pub fn parse_sha256_from_sums_txt(sums: &str, filename: &str) -> Option<String> {
+    let target = filename.trim().to_ascii_lowercase();
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let cleaned = name
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if cleaned == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_app_sha256_from_sums(
+    client: &reqwest::Client,
+    tag_name: &str,
+    asset_name: &str,
+) -> Option<String> {
+    let sums_url = format!("{APP_DOWNLOAD_BASE}/{tag_name}/SHA256SUMS.txt");
+    if !is_allowed_app_download_url(&sums_url) {
+        return None;
+    }
+    let resp = client.get(&sums_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    parse_sha256_from_sums_txt(&text, asset_name)
+}
+
+pub fn verify_sha256_fail_closed(
+    expected: Option<&str>,
+    actual_hex: &str,
+    manual_url: &str,
+) -> Result<(), String> {
+    let Some(exp) = expected.filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+    else {
+        return Err(format!(
+            "Missing SHA-256 checksum for this release; automatic install refused. Download manually from {manual_url}"
+        ));
+    };
+    if !actual_hex.eq_ignore_ascii_case(exp) {
+        return Err("SHA-256 verification failed; download discarded.".to_string());
+    }
+    Ok(())
+}
+
 fn format_hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -454,7 +512,16 @@ where
     }
 
     let is_setup_asset = asset.name.to_ascii_lowercase().ends_with("-setup.exe");
-    let expected_sha256 = parse_expected_sha256_from_digest(asset.digest.as_deref());
+    let expected_sha256 = match parse_expected_sha256_from_digest(asset.digest.as_deref()) {
+        Some(h) => Some(h),
+        None => fetch_app_sha256_from_sums(&client, &rel.tag_name, &asset.name).await,
+    };
+    if expected_sha256.is_none() {
+        return Err(format!(
+            "Missing SHA-256 checksum for {}; automatic install refused. Download manually from {APP_LATEST_WEB}",
+            asset.name
+        ));
+    }
 
     let part_path = updates_dir.join("update.part");
     let staged_path = updates_dir.join("staged_update.exe");
@@ -565,12 +632,12 @@ where
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
 
-    if let Some(expected_hex) = expected_sha256 {
-        let actual_hex = format_hex_lower(&hasher.finalize());
-        if actual_hex != expected_hex {
-            let _ = fs::remove_file(&part_path);
-            return Err("Update SHA-256 verification failed; download discarded.".to_string());
-        }
+    let actual_hex = format_hex_lower(&hasher.finalize());
+    if let Err(err) =
+        verify_sha256_fail_closed(expected_sha256.as_deref(), &actual_hex, APP_LATEST_WEB)
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
     }
 
     fs::rename(&part_path, &staged_path).map_err(|e| {
@@ -861,5 +928,23 @@ mod tests {
         assert!(!is_newer_semver("1.2.0", "1.2.0-beta.1"));
         assert!(!is_newer_semver("1.2.0", "1.2.0+build.5"));
         assert!(is_newer_semver("1.1.2", "v1.2.0-rc.1"));
+    }
+
+    #[test]
+    fn sums_parser_and_fail_closed_verifier_reject_missing_or_mismatch() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let wrong = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let sums = format!("{hash}  ScrcpyCamStudio-v1.2.0-Portable.exe\n");
+        assert_eq!(
+            parse_sha256_from_sums_txt(&sums, "ScrcpyCamStudio-v1.2.0-Portable.exe").as_deref(),
+            Some(hash)
+        );
+        assert!(parse_sha256_from_sums_txt(&sums, "other.exe").is_none());
+        assert!(verify_sha256_fail_closed(Some(hash), hash, APP_LATEST_WEB).is_ok());
+        assert!(verify_sha256_fail_closed(Some(hash), wrong, APP_LATEST_WEB).is_err());
+        let missing = verify_sha256_fail_closed(None, hash, APP_LATEST_WEB)
+            .err()
+            .unwrap_or_default();
+        assert!(missing.contains(APP_LATEST_WEB));
     }
 }

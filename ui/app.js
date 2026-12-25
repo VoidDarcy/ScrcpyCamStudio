@@ -3768,6 +3768,42 @@
     }
   }
 
+  function askConfirm(title, message, okLabel = "Move to Recycle Bin") {
+    const modal = $("confirm-modal");
+    const tEl = $("confirm-modal-title");
+    const mEl = $("confirm-modal-message");
+    const okBtn = $("btn-confirm-ok");
+    const cancelBtn = $("btn-confirm-cancel");
+    if (!modal || !okBtn || !cancelBtn) {
+      return Promise.resolve(true);
+    }
+    if (tEl) tEl.textContent = title || "Confirm";
+    if (mEl) mEl.textContent = message || "";
+    okBtn.textContent = okLabel;
+    modal.classList.remove("hidden");
+    okBtn.focus();
+    return new Promise((resolve) => {
+      const finish = (val) => {
+        modal.classList.add("hidden");
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        modal.onclick = null;
+        document.removeEventListener("keydown", onKey);
+        resolve(val);
+      };
+      const onKey = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          finish(false);
+        }
+      };
+      okBtn.onclick = () => finish(true);
+      cancelBtn.onclick = () => finish(false);
+      modal.onclick = (e) => { if (e.target === modal) finish(false); };
+      document.addEventListener("keydown", onKey);
+    });
+  }
+
   function showCamToast(msg) {
     const el = $("cam-toast");
     if (!el) return;
@@ -5925,7 +5961,16 @@
       }
     };
     $("btn-open-rec-file").onclick = () => selectedRecPath && invoke("reveal_in_explorer", { path: selectedRecPath }).catch(() => {});
-    $("btn-del-rec").onclick = async () => selectedRecPath && renderRecordings(await invoke("delete_recording", { path: selectedRecPath }));
+    $("btn-del-rec").onclick = async () => {
+      if (!selectedRecPath) return;
+      const name = selectedRecPath.split(/[/\\]/).pop() || selectedRecPath;
+      if (!(await askConfirm("Move recording to Recycle Bin?", `Move "${name}" to the Recycle Bin? You can restore it later.`))) return;
+      try {
+        renderRecordings(await invoke("delete_recording", { path: selectedRecPath }));
+      } catch (err) {
+        showCamToast(String(err || "Could not delete recording"));
+      }
+    };
 
     // Settings
     $("btn-reopen-setup").onclick = async () => {
@@ -6043,9 +6088,14 @@
     $("btn-lightbox-open").onclick = () => lightboxPhotoItem && invoke("open_path", { path: lightboxPhotoItem.full_path }).catch(() => {});
     $("btn-lightbox-del").onclick = async () => {
       if (!lightboxPhotoItem) return;
-      const list = await invoke("delete_photo", { path: lightboxPhotoItem.full_path });
-      renderPhotos(list);
-      closePhotoLightbox();
+      if (!(await askConfirm("Move photo to Recycle Bin?", `Move "${lightboxPhotoItem.name}" to the Recycle Bin? You can restore it later.`))) return;
+      try {
+        const list = await invoke("delete_photo", { path: lightboxPhotoItem.full_path });
+        renderPhotos(list);
+        closePhotoLightbox();
+      } catch (err) {
+        showCamToast(String(err || "Could not delete photo"));
+      }
     };
     $("btn-lightbox-copy").onclick = async () => {
       const img = $("lightbox-img");
@@ -6127,7 +6177,14 @@
       if (selectedPhotoPath) invoke("open_path", { path: selectedPhotoPath }).catch(() => {});
     };
     $("btn-del-photo").onclick = async () => {
-      if (selectedPhotoPath) renderPhotos(await invoke("delete_photo", { path: selectedPhotoPath }));
+      if (!selectedPhotoPath) return;
+      const name = selectedPhotoPath.split(/[/\\]/).pop() || selectedPhotoPath;
+      if (!(await askConfirm("Move photo to Recycle Bin?", `Move "${name}" to the Recycle Bin? You can restore it later.`))) return;
+      try {
+        renderPhotos(await invoke("delete_photo", { path: selectedPhotoPath }));
+      } catch (err) {
+        showCamToast(String(err || "Could not delete photo"));
+      }
     };
 
     // Expandable Drawers & Bottom CLI Drawer

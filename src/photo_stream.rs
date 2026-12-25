@@ -442,8 +442,7 @@ impl PhotoStreamManager {
             .map_err(|e| format!("Could not inspect WebSocket port: {e}"))?
             .port();
 
-        let (token_u1, token_u2) = (next_scid(), next_scid());
-        let auth_token = format!("{token_u1:08x}{token_u2:08x}");
+        let auth_token = crate::window_mirror::generate_ws_token()?;
         let ws_url = format!("ws://127.0.0.1:{ws_port}/?token={auth_token}");
 
         let (frame_tx, _) = broadcast::channel::<Vec<u8>>(32);
@@ -459,19 +458,31 @@ impl PhotoStreamManager {
                     let mut rx = bcast.subscribe();
                     let kf = kf_cache.clone();
                     tokio::spawn(async move {
-                        let cb =
-                            |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
-                                let ok = req.uri().query().is_some_and(|q| {
-                                    q.split('&').any(|pair| {
-                                        pair.strip_prefix("token=").is_some_and(|t| t == tok)
-                                    })
+                        let cb = |req: &Request,
+                                  resp: Response|
+                         -> Result<Response, ErrorResponse> {
+                            let origin = req
+                                .headers()
+                                .get("origin")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let origin_ok = crate::window_mirror::is_allowed_ws_origin(origin);
+                            let token_ok = crate::window_mirror::query_token(req.uri().query())
+                                .is_some_and(|t| {
+                                    crate::window_mirror::constant_time_eq(
+                                        t.as_bytes(),
+                                        tok.as_bytes(),
+                                    )
                                 });
-                                if ok {
-                                    Ok(resp)
-                                } else {
-                                    Err(ErrorResponse::new(Some("Unauthorized".to_string())))
-                                }
-                            };
+                            if origin_ok && token_ok {
+                                Ok(resp)
+                            } else {
+                                let mut err = ErrorResponse::new(Some("Unauthorized".to_string()));
+                                *err.status_mut() =
+                                    tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                                Err(err)
+                            }
+                        };
                         let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, cb).await
                         else {
                             return;
@@ -659,7 +670,10 @@ impl PhotoStreamManager {
         });
         let _ = self.events.send(PhotoStreamEvent::Log {
             level: "success".to_string(),
-            message: format!("Fullscreen Photo Stream active ({ws_url})."),
+            message: format!(
+                "Fullscreen Photo Stream active ({}).",
+                crate::window_mirror::redact_ws_url(&ws_url)
+            ),
         });
 
         Ok(ws_url)
