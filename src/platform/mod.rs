@@ -31,17 +31,56 @@ pub struct DockedGeometry {
 pub use windows::{
     align_docked_camera, apply_oled_black_titlebar, capture_native_geometry, capture_window_png,
     clear_host_dock_lock, client_rect_to_screen_rect, compute_aspect_preserving_rect,
-    compute_stage_screen_rect, configure_no_window, configure_std_no_window,
-    create_desktop_and_start_menu_shortcuts, embed_camera_window, ensure_obs_capturable_style,
-    find_camera_window_for_pid, focus_camera_window, hide_console_windows_for_pid,
-    install_host_dock_hook, is_host_minimized, is_window_valid, keep_docked_camera_above_host,
-    launch_or_focus_obs, minimize_camera_window, post_wm_close,
-    send_window_to_background_no_activate, tuck_camera_behind, undock_camera_window,
-    update_existing_shortcuts_icon, update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
+    compute_stage_screen_rect, configure_no_window, configure_process_spawn,
+    configure_std_no_window, create_desktop_and_start_menu_shortcuts, embed_camera_window,
+    ensure_obs_capturable_style, find_camera_window_for_pid, focus_camera_window,
+    install_host_dock_hook, is_host_minimized, is_window_valid, is_windows_autostart_enabled,
+    launch_or_focus_obs, minimize_camera_window, post_wm_close, reveal_in_explorer,
+    send_graceful_ctrl_break, send_window_to_background_no_activate, set_windows_autostart_enabled,
+    tuck_camera_behind, undock_camera_window, update_existing_shortcuts_icon,
+    update_host_dock_lock, OwnedJobObject, WindowFrameGrabber,
 };
 
 #[cfg(not(windows))]
+pub fn is_windows_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_autostart_enabled(_enabled: bool) -> Result<(), String> {
+    Err("Launch at Windows startup is only supported on Windows.".to_string())
+}
+
+#[cfg(not(windows))]
 pub fn configure_no_window(_cmd: &mut tokio::process::Command) {}
+
+#[cfg(not(windows))]
+pub fn configure_process_spawn(_cmd: &mut tokio::process::Command, _hide_window: bool) {}
+
+#[cfg(not(windows))]
+pub fn send_graceful_ctrl_break(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    std::process::Command::new("xdg-open")
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
 
 #[cfg(not(windows))]
 pub fn configure_std_no_window(_cmd: &mut std::process::Command) {}
@@ -64,11 +103,6 @@ impl OwnedJobObject {
 #[cfg(not(windows))]
 pub fn find_camera_window_for_pid(_pid: u32) -> Option<DetectedWindowInfo> {
     None
-}
-
-#[cfg(not(windows))]
-pub fn hide_console_windows_for_pid(_pid: u32, _scrcpy_exe_path: &str) -> bool {
-    false
 }
 
 #[cfg(not(windows))]
@@ -133,6 +167,7 @@ pub fn embed_camera_window(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 pub fn align_docked_camera(
     _cam_hwnd: isize,
     _host_hwnd: isize,
@@ -145,9 +180,6 @@ pub fn align_docked_camera(
     _host_minimized: bool,
 ) {
 }
-
-#[cfg(not(windows))]
-pub fn keep_docked_camera_above_host(_cam_hwnd: isize, _host_insert_after: isize) {}
 
 #[cfg(not(windows))]
 pub fn undock_camera_window(_cam_hwnd: isize, _original_style: isize) {}

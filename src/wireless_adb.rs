@@ -114,6 +114,42 @@ pub async fn pair_device(adb_path: &str, host_port: &str, code: &str) -> Result<
     }
 }
 
+/// Pairs an Android 11+ device via a QR-generated alphanumeric password (never logged or returned).
+pub async fn pair_device_qr(
+    adb_path: &str,
+    host_port: &str,
+    password: &str,
+) -> Result<String, String> {
+    ensure_adb_exists(adb_path)?;
+    let addr = validate_host_port(host_port)?;
+    let clean = password.trim();
+    if clean.len() < 6
+        || clean.len() > 64
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid QR pairing password format.".to_string());
+    }
+    let out = process_controller::run_tool_async(adb_path, &["pair", &addr, clean], 15_000).await;
+    let combined = format!("{}\n{}", out.stdout.trim(), out.stderr.trim())
+        .trim()
+        .replace(clean, "[redacted]");
+    if out.exit_code == 0
+        && combined
+            .to_ascii_lowercase()
+            .contains("successfully paired")
+    {
+        Ok(format!("Paired with {addr}."))
+    } else {
+        Err(if combined.is_empty() {
+            format!("adb QR pair failed (exit code {}).", out.exit_code)
+        } else {
+            combined
+        })
+    }
+}
+
 pub async fn connect_device(adb_path: &str, host_port: &str) -> Result<String, String> {
     ensure_adb_exists(adb_path)?;
     let addr = validate_host_port(host_port)?;
@@ -192,6 +228,173 @@ pub async fn enable_usb_to_wifi(adb_path: &str, serial: &str) -> Result<String, 
     })
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WifiCandidate {
+    pub instance_name: String,
+    pub host_port: String,
+    pub kind: String, // "pairing" | "connect"
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QrPairingSession {
+    pub service_name: String,
+    pub password: String,
+    pub payload: String,
+    pub svg: String,
+    pub expires_in_sec: u64,
+}
+
+impl QrPairingSession {
+    pub fn generate() -> Result<Self, String> {
+        let mut raw = [0u8; 16];
+        getrandom::getrandom(&mut raw)
+            .map_err(|e| format!("CSPRNG failed while generating QR pairing credentials: {e}"))?;
+        let mut svc_hex = String::with_capacity(12);
+        for b in &raw[..6] {
+            svc_hex.push_str(&format!("{b:02X}"));
+        }
+        let mut pass_hex = String::with_capacity(20);
+        for b in &raw[6..16] {
+            pass_hex.push_str(&format!("{b:02x}"));
+        }
+        let service_name = format!("SCS-{svc_hex}");
+        let password = pass_hex;
+        let payload = format!("WIFI:T:ADB;S:{service_name};P:{password};;");
+        let svg = render_qr_svg(&payload)?;
+        Ok(Self {
+            service_name,
+            password,
+            payload,
+            svg,
+            expires_in_sec: 120,
+        })
+    }
+
+    pub fn zeroize(&mut self) {
+        self.password.clear();
+        self.payload.clear();
+        self.svg.clear();
+    }
+}
+
+pub fn render_qr_svg(payload: &str) -> Result<String, String> {
+    use qrcode::render::svg;
+    use qrcode::QrCode;
+    let code = QrCode::new(payload.as_bytes()).map_err(|e| format!("QR encode failed: {e}"))?;
+    Ok(code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#ffffff"))
+        .build())
+}
+
+/// Exponential backoff sequence for Phase 4 Auto-Reconnect Supervisor:
+/// `1s -> 2s -> 4s -> 8s -> 8s` (max 5 attempts).
+pub fn next_reconnect_delay_ms(attempt_zero_based: u32) -> Option<u64> {
+    match attempt_zero_based {
+        0 => Some(1_000),
+        1 => Some(2_000),
+        2 => Some(4_000),
+        3 | 4 => Some(8_000),
+        _ => None,
+    }
+}
+
+/// Phase 5 advisory/adaptive Wi-Fi bitrate ladder: `24 -> 16 -> 12 -> 8 Mbps`.
+pub fn step_down_bitrate_mbps(current_mbps: i32) -> Option<i32> {
+    if current_mbps > 24 {
+        Some(24)
+    } else if current_mbps > 16 {
+        Some(16)
+    } else if current_mbps > 12 {
+        Some(12)
+    } else if current_mbps > 8 {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+pub struct MdnsBrowserHandle {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    daemon: Option<mdns_sd::ServiceDaemon>,
+}
+
+impl MdnsBrowserHandle {
+    pub fn stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(d) = self.daemon.take() {
+            let _ = d.shutdown();
+        }
+    }
+}
+
+impl Drop for MdnsBrowserHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts browsing `_adb-tls-pairing._tcp.local.` and `_adb-tls-connect._tcp.local.`
+/// only while the caller holds the returned handle (e.g. Settings/Pair dialog open).
+pub fn start_mdns_browser<F>(on_candidate: F) -> Result<MdnsBrowserHandle, String>
+where
+    F: Fn(WifiCandidate) + Send + Sync + 'static,
+{
+    let daemon =
+        mdns_sd::ServiceDaemon::new().map_err(|e| format!("Failed to start mDNS browser: {e}"))?;
+    let pair_rx = daemon
+        .browse("_adb-tls-pairing._tcp.local.")
+        .map_err(|e| format!("mDNS pairing browse failed: {e}"))?;
+    let conn_rx = daemon
+        .browse("_adb-tls-connect._tcp.local.")
+        .map_err(|e| format!("mDNS connect browse failed: {e}"))?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cb = std::sync::Arc::new(on_candidate);
+
+    for (kind, rx) in [("pairing", pair_rx), ("connect", conn_rx)] {
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let cb_ref = std::sync::Arc::clone(&cb);
+        let kind_str = kind.to_string();
+        std::thread::Builder::new()
+            .name(format!("scs-mdns-{kind}"))
+            .spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    match rx.recv_timeout(Duration::from_millis(350)) {
+                        Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                            let port = info.get_port();
+                            let ip = info
+                                .get_addresses_v4()
+                                .into_iter()
+                                .find(|a| !a.is_loopback())
+                                .map(|a| a.to_string());
+                            if let Some(ip_str) = ip {
+                                let raw = format!("{ip_str}:{port}");
+                                if let Ok(valid) = validate_host_port(&raw) {
+                                    cb_ref(WifiCandidate {
+                                        instance_name: info.get_fullname().to_string(),
+                                        host_port: valid,
+                                        kind: kind_str.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.to_string().to_ascii_lowercase().contains("timed out") => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed spawning mDNS thread: {e}"))?;
+    }
+
+    Ok(MdnsBrowserHandle {
+        stop,
+        daemon: Some(daemon),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,5 +437,35 @@ mod tests {
             Some("192.168.1.77")
         );
         assert!(parse_wifi_ipv4_from_ip_route("127.0.0.0/8 dev lo src 127.0.0.1").is_none());
+    }
+
+    #[test]
+    fn qr_pairing_session_generates_valid_adb_payload_svg_and_zeroizes() {
+        let mut s = QrPairingSession::generate().unwrap();
+        assert!(s.service_name.starts_with("SCS-"));
+        assert!(s.payload.starts_with("WIFI:T:ADB;S:SCS-"));
+        assert!(s.payload.ends_with(";;"));
+        assert!(s.svg.contains("<svg") && s.svg.contains("</svg>"));
+        assert_eq!(s.expires_in_sec, 120);
+        s.zeroize();
+        assert!(s.password.is_empty());
+        assert!(s.payload.is_empty());
+        assert!(s.svg.is_empty());
+    }
+
+    #[test]
+    fn reconnect_backoff_and_bitrate_ladder_match_spec() {
+        assert_eq!(next_reconnect_delay_ms(0), Some(1_000));
+        assert_eq!(next_reconnect_delay_ms(1), Some(2_000));
+        assert_eq!(next_reconnect_delay_ms(2), Some(4_000));
+        assert_eq!(next_reconnect_delay_ms(3), Some(8_000));
+        assert_eq!(next_reconnect_delay_ms(4), Some(8_000));
+        assert_eq!(next_reconnect_delay_ms(5), None);
+
+        assert_eq!(step_down_bitrate_mbps(32), Some(24));
+        assert_eq!(step_down_bitrate_mbps(24), Some(16));
+        assert_eq!(step_down_bitrate_mbps(16), Some(12));
+        assert_eq!(step_down_bitrate_mbps(12), Some(8));
+        assert_eq!(step_down_bitrate_mbps(8), None);
     }
 }

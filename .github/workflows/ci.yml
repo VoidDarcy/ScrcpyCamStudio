@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  linux-headless:
+    name: Linux Headless Core & Frontend Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rust format check
+        run: cargo fmt --check
+
+      - name: Headless clippy (-D warnings)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+      - name: Headless unit tests
+        run: cargo test --no-default-features
+
+      - name: Frontend JS syntax check
+        run: |
+          find ui -name '*.js' -print0 | xargs -0 -n1 node --check
+
+      - name: Cross-runtime color grade parity test
+        run: |
+          if [ -f scripts/test_grade_parity.mjs ]; then
+            node scripts/test_grade_parity.mjs
+          fi
+
+  windows-full:
+    name: Windows Full Tauri & WGC Build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust format check
+        run: cargo fmt --check
+
+      - name: Full clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Full unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $flags = @(
+            "--remap-path-prefix=$env:USERPROFILE=/home",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$PWD=/workspace"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [char]0x1f)
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release build failed with exit code $LASTEXITCODE."
+          }
+
+          $exeBytes = [System.IO.File]::ReadAllBytes("target\release\ScrcpyCamStudio.exe")
+          $exeAscii = [System.Text.Encoding]::ASCII.GetString($exeBytes)
+          $leakHits = [regex]::Matches($exeAscii, 'C:\\Users\\[^\s\x00"''<>]+', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).Count
+          if ($leakHits -gt 0) {
+            throw "Binary privacy check failed: found $leakHits embedded C:\Users\ path(s) in release executable."
+          }
+          Write-Host "Binary privacy check passed: 0 embedded C:\Users\ paths."
+
+      - name: Verify --self-test on compiled binary
+        run: |
+          $p = Start-Process -FilePath "target\release\ScrcpyCamStudio.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) {
+            throw "Self-test failed with exit code $($p.ExitCode)."
+          }

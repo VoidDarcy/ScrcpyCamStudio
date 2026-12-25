@@ -1,7 +1,7 @@
 use crate::command_builder::{self, quote_arg};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CameraInfo, DeviceInfo, PhoneHealth, ProbeResult, ResolvedBinaries, StudioSettings,
+    CameraInfo, DeviceInfo, EncoderInfo, PhoneHealth, ProbeResult, ResolvedBinaries, StudioSettings,
 };
 use crate::parsers;
 use crate::platform::{self, DetectedWindowInfo, DockedGeometry, OwnedJobObject};
@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -170,22 +170,47 @@ where
 
     tokio::time::timeout(
         Duration::from_secs(3),
-        stream.write_all(b"0012host:track-devices"),
+        stream.write_all(b"0014host:track-devices-l"),
     )
     .await
-    .map_err(|_| "Timed out sending host:track-devices".to_string())?
-    .map_err(|e| format!("Failed writing host:track-devices: {e}"))?;
+    .map_err(|_| "Timed out sending host:track-devices-l".to_string())?
+    .map_err(|e| format!("Failed writing host:track-devices-l: {e}"))?;
 
     let mut status = [0u8; 4];
     tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut status))
         .await
         .map_err(|_| "Timed out awaiting ADB OKAY".to_string())?
         .map_err(|e| format!("Failed reading ADB status: {e}"))?;
+    let mut use_direct_parse = true;
     if &status != b"OKAY" {
-        return Err(format!(
-            "ADB rejected host:track-devices: {}",
-            String::from_utf8_lossy(&status)
-        ));
+        use_direct_parse = false;
+        // Fallback to legacy `host:track-devices` on very old ADB servers.
+        let mut fallback_stream =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+                .await
+                .map_err(|_| "Timed out reconnecting to ADB server".to_string())?
+                .map_err(|e| format!("Could not reconnect to ADB server: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fallback_stream.write_all(b"0012host:track-devices"),
+        )
+        .await
+        .map_err(|_| "Timed out sending host:track-devices".to_string())?
+        .map_err(|e| format!("Failed writing host:track-devices: {e}"))?;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fallback_stream.read_exact(&mut status),
+        )
+        .await
+        .map_err(|_| "Timed out awaiting ADB OKAY".to_string())?
+        .map_err(|e| format!("Failed reading ADB status: {e}"))?;
+        if &status != b"OKAY" {
+            return Err(format!(
+                "ADB rejected host:track-devices: {}",
+                String::from_utf8_lossy(&status)
+            ));
+        }
+        stream = fallback_stream;
     }
 
     loop {
@@ -207,8 +232,10 @@ where
                 .await
                 .map_err(|e| format!("ADB track-devices payload error: {e}"))?;
         }
-        // Fetch rich `-l` model names once per actual USB/Wi-Fi plug/unplug/auth event.
-        if let Ok(devs) = scan_adb_devices(adb_path).await {
+        if use_direct_parse {
+            let text = String::from_utf8_lossy(&payload);
+            on_change(parsers::parse_adb_devices(&text)).await;
+        } else if let Ok(devs) = scan_adb_devices(adb_path).await {
             on_change(devs).await;
         }
     }
@@ -262,6 +289,14 @@ fn build_device_flag_args(settings: &StudioSettings) -> Vec<String> {
     }
 }
 
+static PROBE_CACHE: OnceLock<Mutex<std::collections::HashMap<String, ProbeResult>>> =
+    OnceLock::new();
+
+pub async fn clear_probe_cache() {
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    cache.lock().await.clear();
+}
+
 pub async fn probe_cameras_quick(
     settings: &StudioSettings,
     bins: &ResolvedBinaries,
@@ -277,11 +312,13 @@ pub async fn probe_cameras_quick(
     let mut size_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
     size_args.extend(["--video-source=camera", "--list-camera-sizes"]);
 
-    let cam_out = run_tool_async(&bins.scrcpy_path, &cam_args, 8000).await;
+    let (cam_out, size_out) = tokio::join!(
+        run_tool_async(&bins.scrcpy_path, &cam_args, 8000),
+        run_tool_async(&bins.scrcpy_path, &size_args, 8000)
+    );
     let cam_text = format!("{}\n{}", cam_out.stdout, cam_out.stderr);
     let mut cams = parsers::parse_cameras(&cam_text);
 
-    let size_out = run_tool_async(&bins.scrcpy_path, &size_args, 8000).await;
     let size_text = format!("{}\n{}", size_out.stdout, size_out.stderr);
     if cams.is_empty() {
         cams = parsers::parse_cameras(&size_text);
@@ -291,6 +328,14 @@ pub async fn probe_cameras_quick(
 }
 
 pub async fn probe_device_full(settings: &StudioSettings, bins: &ResolvedBinaries) -> ProbeResult {
+    let cache_key = format!("{}::{}", settings.serial.trim(), bins.scrcpy_version.trim());
+    if !settings.serial.trim().is_empty() {
+        let cache = PROBE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Some(hit) = cache.lock().await.get(&cache_key).cloned() {
+            return hit;
+        }
+    }
+
     let mut res = ProbeResult::default();
     if bins.scrcpy_path.trim().is_empty() || !Path::new(&bins.scrcpy_path).is_file() {
         res.ok = false;
@@ -307,9 +352,11 @@ pub async fn probe_device_full(settings: &StudioSettings, bins: &ResolvedBinarie
     let mut enc_args: Vec<&str> = dev_flags.iter().map(String::as_str).collect();
     enc_args.push("--list-encoders");
 
-    let cam_run = run_tool_async(&bins.scrcpy_path, &cam_args, 15000).await;
-    let size_run = run_tool_async(&bins.scrcpy_path, &size_args, 15000).await;
-    let enc_run = run_tool_async(&bins.scrcpy_path, &enc_args, 15000).await;
+    let (cam_run, size_run, enc_run) = tokio::join!(
+        run_tool_async(&bins.scrcpy_path, &cam_args, 15000),
+        run_tool_async(&bins.scrcpy_path, &size_args, 15000),
+        run_tool_async(&bins.scrcpy_path, &enc_args, 15000)
+    );
 
     let cam_text = format!("{}\n{}", cam_run.stdout, cam_run.stderr)
         .trim()
@@ -342,6 +389,9 @@ pub async fn probe_device_full(settings: &StudioSettings, bins: &ResolvedBinarie
         } else {
             cam_text
         };
+    } else if !settings.serial.trim().is_empty() {
+        let cache = PROBE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        cache.lock().await.insert(cache_key, res.clone());
     }
     res
 }
@@ -456,9 +506,175 @@ pub async fn export_graded_recording(
     }
 }
 
+static FFMPEG_HW_ENCODER_CACHE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+pub async fn probe_ffmpeg_hw_h264_encoder(ffmpeg_path: &str) -> String {
+    let cache = FFMPEG_HW_ENCODER_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((cached_path, cached_enc)) = cache.lock().await.clone() {
+        if cached_path == ffmpeg_path {
+            return cached_enc;
+        }
+    }
+    let out = run_tool_async(ffmpeg_path, &["-hide_banner", "-encoders"], 5_000).await;
+    let selected = if out.exit_code == 0 {
+        let txt = out.stdout.as_str();
+        if txt.contains("h264_nvenc") {
+            "h264_nvenc"
+        } else if txt.contains("h264_qsv") {
+            "h264_qsv"
+        } else if txt.contains("h264_amf") {
+            "h264_amf"
+        } else {
+            "libx264"
+        }
+    } else {
+        "libx264"
+    }
+    .to_string();
+    *cache.lock().await = Some((ffmpeg_path.to_string(), selected.clone()));
+    selected
+}
+
+/// Graded FFmpeg export with HW encoder auto-detection (`nvenc -> qsv -> amf -> libx264`),
+/// `-progress pipe:1` streaming progress updates, no fixed 180s timeout, and cancellation support.
+pub async fn export_graded_recording_with_progress<F>(
+    ffmpeg_path: &str,
+    input_path: &str,
+    cube_lut_path: &str,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> AppResult<String>
+where
+    F: FnMut(f64, &str) + Send,
+{
+    if ffmpeg_path.trim().is_empty() || !Path::new(ffmpeg_path).is_file() {
+        return Err(AppError::Message(
+            "ffmpeg not found. Set ffmpeg path in Settings -> Tool Paths.".to_string(),
+        ));
+    }
+    if cube_lut_path.trim().is_empty() || !Path::new(cube_lut_path).is_file() {
+        return Err(AppError::Message(
+            "Active color grade LUT file is missing.".to_string(),
+        ));
+    }
+
+    let encoder = probe_ffmpeg_hw_h264_encoder(ffmpeg_path).await;
+    let in_p = Path::new(input_path);
+    let parent = in_p.parent().unwrap_or_else(|| Path::new("."));
+    let stem = in_p.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let out_path = parent.join(format!("{stem}_Graded.mp4"));
+    let tmp_path = parent.join(format!("{stem}_Graded.tmp.mp4"));
+    let out_str = out_path.to_string_lossy().into_owned();
+    let tmp_str = tmp_path.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let escaped = escape_ffmpeg_filter_path(cube_lut_path);
+    let vf = format!("lut3d=file='{escaped}':interp=tetrahedral");
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-y", "-i", input_path, "-vf", &vf, "-c:v", &encoder]);
+    match encoder.as_str() {
+        "h264_nvenc" => {
+            cmd.args(["-cq", "19", "-preset", "p4"]);
+        }
+        "h264_qsv" => {
+            cmd.args(["-global_quality", "19", "-preset", "fast"]);
+        }
+        "h264_amf" => {
+            cmd.args(["-qp_i", "19", "-qp_p", "19", "-quality", "balanced"]);
+        }
+        _ => {
+            cmd.args(["-crf", "18", "-preset", "fast"]);
+        }
+    }
+    cmd.args([
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        &tmp_str,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    platform::configure_no_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| AppError::Process(format!("Failed spawning ffmpeg export: {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_task = stderr.map(|se| {
+        tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut reader = BufReader::new(se);
+            let _ = reader.read_to_string(&mut buf).await;
+            buf
+        })
+    });
+
+    on_progress(0.0, &encoder);
+    if let Some(so) = stdout {
+        let mut lines = BufReader::new(so).lines();
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(AppError::Process("Export canceled.".to_string()));
+            }
+            match tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Some(val) = line.strip_prefix("out_time_us=") {
+                        if let Ok(us) = val.trim().parse::<f64>() {
+                            on_progress((us / 1_000_000.0).max(0.0), &encoder);
+                        }
+                    } else if line.trim() == "progress=end" {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = child.kill().await;
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::Process("Export canceled.".to_string()));
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| AppError::Process(format!("FFmpeg wait failed: {e}")))?;
+    let stderr_txt = if let Some(t) = stderr_task {
+        t.await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if status.success() {
+        finalize_temp_video(&tmp_path, &out_path)?;
+        Ok(out_str)
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
+        Err(AppError::Process(format!(
+            "FFmpeg graded export failed ({encoder}): {}",
+            stderr_txt.trim()
+        )))
+    }
+}
+
 struct ActiveSession {
-    child: Option<Child>,
     pid: u32,
+    kill_notify: Arc<tokio::sync::Notify>,
+    exit_rx: tokio::sync::watch::Receiver<Option<i32>>,
     job: Option<OwnedJobObject>,
     camera_hwnd: isize,
     original_cam_style: isize,
@@ -543,23 +759,46 @@ impl ScrcpyManager {
         probed_cameras: Vec<CameraInfo>,
         skip_obs_auto_launch: bool,
     ) -> Result<(), String> {
+        self.start_with_encoders(
+            settings,
+            bins,
+            record_dir,
+            probed_cameras,
+            Vec::new(),
+            skip_obs_auto_launch,
+        )
+        .await
+    }
+
+    pub async fn start_with_encoders(
+        &self,
+        settings: StudioSettings,
+        bins: ResolvedBinaries,
+        record_dir: String,
+        probed_cameras: Vec<CameraInfo>,
+        probed_video_encoders: Vec<EncoderInfo>,
+        skip_obs_auto_launch: bool,
+    ) -> Result<(), String> {
         self.start_internal(
             settings,
             bins,
             record_dir,
             probed_cameras,
+            probed_video_encoders,
             skip_obs_auto_launch,
             0,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_internal<'a>(
         &'a self,
         settings: StudioSettings,
         bins: ResolvedBinaries,
         record_dir: String,
         probed_cameras: Vec<CameraInfo>,
+        probed_video_encoders: Vec<EncoderInfo>,
         skip_obs_auto_launch: bool,
         retry_stage: u8,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
@@ -590,11 +829,12 @@ impl ScrcpyManager {
                 let _ = std::fs::create_dir_all(&eff_rec_dir);
             }
 
-            let built = command_builder::build_scrcpy_command(
+            let built = command_builder::build_scrcpy_command_with_version(
                 &settings,
                 &bins.scrcpy_path,
                 &eff_rec_dir,
                 bins.scrcpy_major,
+                bins.scrcpy_minor,
                 None,
                 Some(&probed_cameras),
             );
@@ -614,7 +854,7 @@ impl ScrcpyManager {
             if !bins.adb_path.trim().is_empty() && Path::new(&bins.adb_path).is_file() {
                 cmd.env("ADB", &bins.adb_path);
             }
-            platform::configure_no_window(&mut cmd);
+            platform::configure_process_spawn(&mut cmd, settings.hide_terminal_window);
 
             let mut child = cmd
                 .spawn()
@@ -635,14 +875,17 @@ impl ScrcpyManager {
             let stderr = child.stderr.take();
             let ready_signaled = Arc::new(AtomicBool::new(false));
             let stopping = Arc::new(AtomicBool::new(false));
+            let kill_notify = Arc::new(tokio::sync::Notify::new());
+            let (exit_tx, exit_rx) = tokio::sync::watch::channel::<Option<i32>>(None);
             let rec_path = built.record_file_path.clone();
 
             let without_obs = skip_obs_auto_launch || !settings.auto_open_obs;
             {
                 let mut guard = self.inner.lock().await;
                 *guard = Some(ActiveSession {
-                    child: Some(child),
                     pid,
+                    kill_notify: Arc::clone(&kill_notify),
+                    exit_rx,
                     job,
                     camera_hwnd: 0,
                     original_cam_style: 0,
@@ -816,116 +1059,109 @@ impl ScrcpyManager {
                 });
             }
 
-            // Wait watcher: tracks process exit cleanly + triggers safe-mode retry if needed
+            // Event-driven exit watcher: awaits child exit directly without polling or holding mutex
             let mgr_exit = self.clone();
+            let exit_kill_rx = Arc::clone(&kill_notify);
             tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    let exited = {
-                        let mut guard = mgr_exit.inner.lock().await;
-                        match guard.as_mut() {
-                            Some(sess) if sess.pid == pid => match sess.child.as_mut() {
-                                Some(ch) => match ch.try_wait() {
-                                    Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
-                                    Ok(None) => None,
-                                    Err(_) => Some(-1),
-                                },
-                                None => Some(0),
-                            },
-                            _ => return,
+                let status_res = tokio::select! {
+                    res = child.wait() => res,
+                    () = exit_kill_rx.notified() => {
+                        let _ = child.kill().await;
+                        child.wait().await
+                    }
+                };
+                let code = status_res.ok().and_then(|s| s.code()).unwrap_or(-1);
+                let _ = exit_tx.send(Some(code));
+
+                let was_rec = settings.record_enabled;
+                let was_ready = ready_signaled.load(Ordering::SeqCst);
+                let was_stopping = stopping.load(Ordering::SeqCst);
+
+                if was_stopping {
+                    // stop() already owns teardown and state reset cleanly
+                    return;
+                }
+
+                mgr_exit.emit_log(
+                    if code == 0 { "info" } else { "error" },
+                    format!("scrcpy exited (code={code})."),
+                );
+
+                if was_rec && !rec_path.is_empty() {
+                    match std::fs::metadata(&rec_path) {
+                        Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                            mgr_exit.emit_log("success", format!("Recording saved: {rec_path}"));
+                            let _ = mgr_exit
+                                .events_tx
+                                .send(SessionEvent::RecordingFinished(rec_path.clone()));
                         }
-                    };
-
-                    if let Some(code) = exited {
-                        let was_rec = settings.record_enabled;
-                        let was_ready = ready_signaled.load(Ordering::SeqCst);
-                        let was_stopping = stopping.load(Ordering::SeqCst);
-
-                        if was_stopping {
-                            // stop() already owns teardown and state reset cleanly
-                            return;
-                        }
-
-                        mgr_exit.emit_log(
-                            if code == 0 { "info" } else { "error" },
-                            format!("scrcpy exited (code={code})."),
-                        );
-
-                        if was_rec && !rec_path.is_empty() {
-                            match std::fs::metadata(&rec_path) {
-                                Ok(meta) if meta.is_file() && meta.len() > 0 => {
-                                    mgr_exit.emit_log(
-                                        "success",
-                                        format!("Recording saved: {rec_path}"),
-                                    );
-                                    let _ = mgr_exit
-                                        .events_tx
-                                        .send(SessionEvent::RecordingFinished(rec_path.clone()));
-                                }
-                                Ok(_) => {
-                                    mgr_exit.emit_log(
-                                        "warn",
-                                        format!("Recording file is empty and was not indexed: {rec_path}"),
-                                    );
-                                }
-                                Err(_) => {}
-                            }
-                        }
-
-                        {
-                            let mut guard = mgr_exit.inner.lock().await;
-                            if guard.as_ref().is_some_and(|s| s.pid == pid) {
-                                *guard = None;
-                            }
-                        }
-                        let _ = mgr_exit
-                            .events_tx
-                            .send(SessionEvent::CameraWindowDetected(None));
-
-                        if code != 0 && !was_ready && retry_stage < 2 {
-                            let next_stage = retry_stage + 1;
-                            let mut safe = command_builder::build_safe_fallback_settings(
-                                &settings,
-                                Some(&probed_cameras),
+                        Ok(_) => {
+                            mgr_exit.emit_log(
+                                "warn",
+                                format!("Recording file is empty and was not indexed: {rec_path}"),
                             );
-                            if next_stage == 1 {
-                                mgr_exit.emit_log(
-                                    "warn",
-                                    format!(
-                                        "Camera launch failed on this phone (exit code {code}) — retrying with universal minimal compatible settings..."
-                                    ),
-                                );
-                            } else {
-                                safe.video_encoder = "c2.android.avc.encoder".to_string();
-                                mgr_exit.emit_log(
-                                    "warn",
-                                    format!(
-                                        "Hardware camera encoder failed (exit code {code}) — retrying with universal Android software H.264 encoder (c2.android.avc.encoder)..."
-                                    ),
-                                );
-                            }
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            if let Err(err) = mgr_exit
-                                .start_internal(
-                                    safe,
-                                    bins,
-                                    eff_rec_dir,
-                                    probed_cameras,
-                                    skip_obs_auto_launch,
-                                    next_stage,
-                                )
-                                .await
-                            {
-                                mgr_exit.emit_log("error", err);
-                                mgr_exit.emit_state(false, false, false, "IDLE");
-                            }
-                            return;
                         }
-
-                        mgr_exit.emit_state(false, false, false, "IDLE");
-                        return;
+                        Err(_) => {}
                     }
                 }
+
+                {
+                    let mut guard = mgr_exit.inner.lock().await;
+                    if guard.as_ref().is_some_and(|s| s.pid == pid) {
+                        *guard = None;
+                    }
+                }
+                let _ = mgr_exit
+                    .events_tx
+                    .send(SessionEvent::CameraWindowDetected(None));
+
+                if code != 0 && !was_ready && retry_stage < 2 {
+                    let next_stage = retry_stage + 1;
+                    let mut safe = command_builder::build_safe_fallback_settings(
+                        &settings,
+                        Some(&probed_cameras),
+                    );
+                    if next_stage == 1 {
+                        mgr_exit.emit_log(
+                            "warn",
+                            format!(
+                                "Camera launch failed on this phone (exit code {code}) — retrying with universal minimal compatible settings..."
+                            ),
+                        );
+                    } else {
+                        let picked = pick_software_fallback_encoder(&probed_video_encoders);
+                        let enc_desc = picked
+                            .as_deref()
+                            .unwrap_or("Android default encoder")
+                            .to_string();
+                        safe.video_encoder = picked.unwrap_or_default();
+                        mgr_exit.emit_log(
+                            "warn",
+                            format!(
+                                "Hardware camera encoder failed (exit code {code}) — retrying with {enc_desc}..."
+                            ),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    if let Err(err) = mgr_exit
+                        .start_internal(
+                            safe,
+                            bins,
+                            eff_rec_dir,
+                            probed_cameras,
+                            probed_video_encoders,
+                            skip_obs_auto_launch,
+                            next_stage,
+                        )
+                        .await
+                    {
+                        mgr_exit.emit_log("error", err);
+                        mgr_exit.emit_state(false, false, false, "IDLE");
+                    }
+                    return;
+                }
+
+                mgr_exit.emit_state(false, false, false, "IDLE");
             });
 
             Ok(())
@@ -933,15 +1169,17 @@ impl ScrcpyManager {
     }
 
     pub async fn stop(&self) {
-        let (mut child_opt, cam_hwnd, was_without_obs) = {
-            let mut guard = self.inner.lock().await;
-            let Some(sess) = guard.as_mut() else {
+        let (kill_notify, mut exit_rx, cam_hwnd, pid, was_without_obs) = {
+            let guard = self.inner.lock().await;
+            let Some(sess) = guard.as_ref() else {
                 return;
             };
             sess.stopping.store(true, Ordering::SeqCst);
             (
-                sess.child.take(),
+                Arc::clone(&sess.kill_notify),
+                sess.exit_rx.clone(),
                 sess.camera_hwnd,
+                sess.pid,
                 sess.launched_without_obs,
             )
         };
@@ -952,18 +1190,34 @@ impl ScrcpyManager {
             "Stopping scrcpy cleanly so MP4/MKV headers finalize...",
         );
 
-        if let Some(mut ch) = child_opt.take() {
+        if exit_rx.borrow().is_none() {
             if cam_hwnd != 0 {
                 let _ =
                     tokio::task::spawn_blocking(move || platform::post_wm_close(cam_hwnd)).await;
+            } else if pid > 0 {
+                let _ =
+                    tokio::task::spawn_blocking(move || platform::send_graceful_ctrl_break(pid))
+                        .await;
             }
-            if tokio::time::timeout(Duration::from_secs(4), ch.wait())
-                .await
-                .is_err()
-            {
+            let wait_graceful = tokio::time::timeout(Duration::from_secs(4), async {
+                while exit_rx.borrow().is_none() {
+                    if exit_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            if wait_graceful.is_err() {
                 self.emit_log("warn", "Graceful stop timed out; forcing process close...");
-                let _ = ch.kill().await;
-                let _ = tokio::time::timeout(Duration::from_secs(2), ch.wait()).await;
+                kill_notify.notify_waiters();
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    while exit_rx.borrow().is_none() {
+                        if exit_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .await;
             }
         }
 
@@ -1002,26 +1256,51 @@ impl ScrcpyManager {
         w: i32,
         h: i32,
     ) -> bool {
-        let mut guard = self.inner.lock().await;
-        let Some(sess) = guard.as_mut() else {
-            return false;
+        let (mut cam, pid, geom) = {
+            let guard = self.inner.lock().await;
+            let Some(sess) = guard.as_ref() else {
+                return false;
+            };
+            (sess.camera_hwnd, sess.pid, sess.geometry)
         };
-        if sess.camera_hwnd == 0 && sess.pid > 0 {
-            if let Some(win) = platform::find_camera_window_for_pid(sess.pid) {
-                sess.camera_hwnd = win.handle;
+        if cam == 0 && pid > 0 {
+            if let Some(win) =
+                tokio::task::spawn_blocking(move || platform::find_camera_window_for_pid(pid))
+                    .await
+                    .ok()
+                    .flatten()
+            {
+                cam = win.handle;
+                let mut guard = self.inner.lock().await;
+                if let Some(sess) = guard.as_mut() {
+                    if sess.pid == pid && sess.camera_hwnd == 0 {
+                        sess.camera_hwnd = cam;
+                    }
+                }
             }
         }
-        if sess.camera_hwnd == 0 {
+        if cam == 0 {
             return false;
         }
-        let cam = sess.camera_hwnd;
-        let geom = sess.geometry;
-        let orig = platform::embed_camera_window(cam, host_hwnd, sx, sy, w, h, geom);
+        let orig = tokio::task::spawn_blocking(move || {
+            platform::embed_camera_window(cam, host_hwnd, sx, sy, w, h, geom)
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(style) = orig {
+            let mut guard = self.inner.lock().await;
+            let Some(sess) = guard.as_mut() else {
+                return false;
+            };
+            if sess.pid != pid || sess.camera_hwnd != cam {
+                return false;
+            }
             if sess.original_cam_style == 0 {
                 sess.original_cam_style = style;
             }
             sess.is_embedded = true;
+            drop(guard);
             self.emit_log(
                 "success",
                 "Docked live camera inside Studio stage at native aspect ratio (OBS-safe).",
@@ -1146,6 +1425,25 @@ async fn pipe_log_stream<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+pub fn pick_software_fallback_encoder(probed: &[EncoderInfo]) -> Option<String> {
+    if probed.is_empty() {
+        return Some("c2.android.avc.encoder".to_string());
+    }
+    if let Some(enc) = probed
+        .iter()
+        .find(|e| e.encoder.eq_ignore_ascii_case("c2.android.avc.encoder"))
+    {
+        return Some(enc.encoder.clone());
+    }
+    if let Some(enc) = probed
+        .iter()
+        .find(|e| e.encoder.eq_ignore_ascii_case("OMX.google.h264.encoder"))
+    {
+        return Some(enc.encoder.clone());
+    }
+    None
+}
+
 pub fn full_command_line_quote_note(exe: &str, args: &[String]) -> String {
     format!(
         "{} {}",
@@ -1179,5 +1477,47 @@ mod tests {
         assert_eq!(h.battery_pct, Some(84));
         assert_eq!(h.temp_c, Some(34.5));
         assert!(h.plugged);
+    }
+
+    #[test]
+    fn pick_software_fallback_encoder_prefers_c2_then_omx_then_default() {
+        assert_eq!(
+            pick_software_fallback_encoder(&[]).as_deref(),
+            Some("c2.android.avc.encoder")
+        );
+
+        let both = vec![
+            EncoderInfo {
+                codec: "h264".to_string(),
+                encoder: "OMX.google.h264.encoder".to_string(),
+                is_video: true,
+            },
+            EncoderInfo {
+                codec: "h264".to_string(),
+                encoder: "c2.android.avc.encoder".to_string(),
+                is_video: true,
+            },
+        ];
+        assert_eq!(
+            pick_software_fallback_encoder(&both).as_deref(),
+            Some("c2.android.avc.encoder")
+        );
+
+        let omx_only = vec![EncoderInfo {
+            codec: "h264".to_string(),
+            encoder: "OMX.google.h264.encoder".to_string(),
+            is_video: true,
+        }];
+        assert_eq!(
+            pick_software_fallback_encoder(&omx_only).as_deref(),
+            Some("OMX.google.h264.encoder")
+        );
+
+        let hw_only = vec![EncoderInfo {
+            codec: "h264".to_string(),
+            encoder: "c2.qti.avc.encoder".to_string(),
+            is_video: true,
+        }];
+        assert_eq!(pick_software_fallback_encoder(&hw_only), None);
     }
 }

@@ -13,6 +13,9 @@ pub mod platform;
 pub mod process_controller;
 pub mod scrcpy_downloader;
 pub mod storage;
+pub mod studio_logic;
+pub mod svg_sanitize;
+#[cfg(feature = "tauri-app")]
 pub mod tauri_app;
 pub mod window_mirror;
 pub mod wireless_adb;

@@ -28,6 +28,8 @@ pub struct AppUpdateInfo {
     pub install_mode: String,
     pub asset_name: String,
     pub asset_size: u64,
+    #[serde(default)]
+    pub check_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,22 +59,73 @@ struct ReleaseMeta {
     assets: Vec<ReleaseAsset>,
 }
 
-pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
-    let parse_parts = |s: &str| -> (u32, u32, u32) {
-        let clean = s
-            .trim()
-            .trim_start_matches('v')
-            .trim_start_matches('V')
-            .split('-')
-            .next()
-            .unwrap_or("");
-        let mut it = clean.split('.');
-        let major = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        let minor = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        let patch = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-        (major, minor, patch)
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: Vec<String>,
+}
+
+fn parse_semver(s: &str) -> ParsedSemver {
+    let clean = s
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('+')
+        .next()
+        .unwrap_or("");
+    let (core, pre_str) = clean.split_once('-').unwrap_or((clean, ""));
+    let mut it = core.split('.');
+    let major = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let minor = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let patch = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let pre = if pre_str.is_empty() {
+        Vec::new()
+    } else {
+        pre_str
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
     };
-    parse_parts(candidate) > parse_parts(current)
+    ParsedSemver {
+        major,
+        minor,
+        patch,
+        pre,
+    }
+}
+
+fn compare_pre_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
+    let cur = parse_semver(current);
+    let cand = parse_semver(candidate);
+    let core_cmp = (cand.major, cand.minor, cand.patch).cmp(&(cur.major, cur.minor, cur.patch));
+    if core_cmp != std::cmp::Ordering::Equal {
+        return core_cmp == std::cmp::Ordering::Greater;
+    }
+    match (cur.pre.is_empty(), cand.pre.is_empty()) {
+        (true, true) => false,
+        (false, true) => true,
+        (true, false) => false,
+        (false, false) => {
+            for (ca, cb) in cur.pre.iter().zip(cand.pre.iter()) {
+                let ord = compare_pre_ident(cb, ca);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord == std::cmp::Ordering::Greater;
+                }
+            }
+            cand.pre.len() > cur.pre.len()
+        }
+    }
 }
 
 pub fn is_installed_setup_mode() -> bool {
@@ -129,6 +182,64 @@ fn parse_expected_sha256_from_digest(digest: Option<&str>) -> Option<String> {
     } else {
         None
     }
+}
+
+pub fn parse_sha256_from_sums_txt(sums: &str, filename: &str) -> Option<String> {
+    let target = filename.trim().to_ascii_lowercase();
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let cleaned = name
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if cleaned == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+async fn fetch_app_sha256_from_sums(
+    client: &reqwest::Client,
+    tag_name: &str,
+    asset_name: &str,
+) -> Option<String> {
+    let sums_url = format!("{APP_DOWNLOAD_BASE}/{tag_name}/SHA256SUMS.txt");
+    if !is_allowed_app_download_url(&sums_url) {
+        return None;
+    }
+    let resp = client.get(&sums_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    parse_sha256_from_sums_txt(&text, asset_name)
+}
+
+pub fn verify_sha256_fail_closed(
+    expected: Option<&str>,
+    actual_hex: &str,
+    manual_url: &str,
+) -> Result<(), String> {
+    let Some(exp) = expected.filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+    else {
+        return Err(format!(
+            "Missing SHA-256 checksum for this release; automatic install refused. Download manually from {manual_url}"
+        ));
+    };
+    if !actual_hex.eq_ignore_ascii_case(exp) {
+        return Err("SHA-256 verification failed; download discarded.".to_string());
+    }
+    Ok(())
 }
 
 fn format_hex_lower(bytes: &[u8]) -> String {
@@ -221,7 +332,7 @@ pub async fn check_latest_update() -> AppUpdateInfo {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let prefer_setup = is_installed_setup_mode();
     let install_mode = if prefer_setup { "setup" } else { "portable" }.to_string();
-    let none_info = || AppUpdateInfo {
+    let none_info = |err: Option<String>| AppUpdateInfo {
         current_version: current.clone(),
         latest_version: current.clone(),
         has_update: false,
@@ -230,13 +341,16 @@ pub async fn check_latest_update() -> AppUpdateInfo {
         install_mode: install_mode.clone(),
         asset_name: String::new(),
         asset_size: 0,
+        check_error: err,
     };
 
-    let Ok(client) = build_http_client(8) else {
-        return none_info();
+    let client = match build_http_client(8) {
+        Ok(c) => c,
+        Err(e) => return none_info(Some(e)),
     };
-    let Ok(rel) = fetch_latest_release(&client).await else {
-        return none_info();
+    let rel = match fetch_latest_release(&client).await {
+        Ok(r) => r,
+        Err(e) => return none_info(Some(e)),
     };
 
     let safe_url = if rel
@@ -261,6 +375,7 @@ pub async fn check_latest_update() -> AppUpdateInfo {
         install_mode,
         asset_name: selected.map(|a| a.name.clone()).unwrap_or_default(),
         asset_size: selected.map_or(0, |a| a.size),
+        check_error: None,
     }
 }
 
@@ -397,7 +512,16 @@ where
     }
 
     let is_setup_asset = asset.name.to_ascii_lowercase().ends_with("-setup.exe");
-    let expected_sha256 = parse_expected_sha256_from_digest(asset.digest.as_deref());
+    let expected_sha256 = match parse_expected_sha256_from_digest(asset.digest.as_deref()) {
+        Some(h) => Some(h),
+        None => fetch_app_sha256_from_sums(&client, &rel.tag_name, &asset.name).await,
+    };
+    if expected_sha256.is_none() {
+        return Err(format!(
+            "Missing SHA-256 checksum for {}; automatic install refused. Download manually from {APP_LATEST_WEB}",
+            asset.name
+        ));
+    }
 
     let part_path = updates_dir.join("update.part");
     let staged_path = updates_dir.join("staged_update.exe");
@@ -508,12 +632,12 @@ where
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
 
-    if let Some(expected_hex) = expected_sha256 {
-        let actual_hex = format_hex_lower(&hasher.finalize());
-        if actual_hex != expected_hex {
-            let _ = fs::remove_file(&part_path);
-            return Err("Update SHA-256 verification failed; download discarded.".to_string());
-        }
+    let actual_hex = format_hex_lower(&hasher.finalize());
+    if let Err(err) =
+        verify_sha256_fail_closed(expected_sha256.as_deref(), &actual_hex, APP_LATEST_WEB)
+    {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
     }
 
     fs::rename(&part_path, &staged_path).map_err(|e| {
@@ -793,5 +917,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_newer_semver_handles_prerelease_precedence() {
+        assert!(is_newer_semver("1.2.0-alpha", "1.2.0-beta"));
+        assert!(is_newer_semver("1.2.0-beta.1", "1.2.0-beta.2"));
+        assert!(is_newer_semver("1.2.0-beta.2", "1.2.0-beta.10"));
+        assert!(is_newer_semver("1.2.0-beta.1", "1.2.0"));
+        assert!(!is_newer_semver("1.2.0", "1.2.0-beta.1"));
+        assert!(!is_newer_semver("1.2.0", "1.2.0+build.5"));
+        assert!(is_newer_semver("1.1.2", "v1.2.0-rc.1"));
+    }
+
+    #[test]
+    fn sums_parser_and_fail_closed_verifier_reject_missing_or_mismatch() {
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let wrong = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let sums = format!("{hash}  ScrcpyCamStudio-v1.2.0-Portable.exe\n");
+        assert_eq!(
+            parse_sha256_from_sums_txt(&sums, "ScrcpyCamStudio-v1.2.0-Portable.exe").as_deref(),
+            Some(hash)
+        );
+        assert!(parse_sha256_from_sums_txt(&sums, "other.exe").is_none());
+        assert!(verify_sha256_fail_closed(Some(hash), hash, APP_LATEST_WEB).is_ok());
+        assert!(verify_sha256_fail_closed(Some(hash), wrong, APP_LATEST_WEB).is_err());
+        let missing = verify_sha256_fail_closed(None, hash, APP_LATEST_WEB)
+            .err()
+            .unwrap_or_default();
+        assert!(missing.contains(APP_LATEST_WEB));
     }
 }

@@ -178,16 +178,63 @@ pub fn load_config() -> AppConfig {
     load_config_from(&config_file_path(), &default_recordings_dir())
 }
 
+pub enum OpenTarget {
+    Path(PathBuf),
+    Url(String),
+}
+
+const ALLOWED_GITHUB_URL_PREFIX: &str = "https://github.com/VoidDarcy/ScrcpyCamStudio/";
+
+pub fn validate_open_path(raw: &str, allowed_dirs: &[PathBuf]) -> Result<OpenTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("Refused empty or invalid path.".to_string());
+    }
+    if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("ms-") {
+        if trimmed.starts_with(ALLOWED_GITHUB_URL_PREFIX)
+            && !trimmed.contains("..")
+            && !trimmed.contains('@')
+            && !trimmed.chars().any(char::is_whitespace)
+        {
+            return Ok(OpenTarget::Url(trimmed.to_string()));
+        }
+        return Err("Refused to open untrusted URL scheme or host.".to_string());
+    }
+
+    let canon_target =
+        fs::canonicalize(trimmed).map_err(|_| "Target path does not exist.".to_string())?;
+    for dir in allowed_dirs {
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if canon_target.starts_with(&canon_dir) {
+                return Ok(OpenTarget::Path(canon_target));
+            }
+        }
+    }
+    Err("Refused to open path outside Studio-managed folders.".to_string())
+}
+
 pub fn load_config_from(path: &Path, fallback_record_dir: &Path) -> AppConfig {
     if let Ok(raw) = fs::read_to_string(path) {
-        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-            if cfg.record_dir.trim().is_empty() {
-                cfg.record_dir = fallback_record_dir.to_string_lossy().into_owned();
+        match serde_json::from_str::<AppConfig>(&raw) {
+            Ok(mut cfg) => {
+                if cfg.record_dir.trim().is_empty() {
+                    cfg.record_dir = fallback_record_dir.to_string_lossy().into_owned();
+                }
+                if cfg.theme_name.trim().is_empty() {
+                    cfg.theme_name = "oled".to_string();
+                }
+                return cfg;
             }
-            if cfg.theme_name.trim().is_empty() {
-                cfg.theme_name = "oled".to_string();
+            Err(_) if !raw.trim().is_empty() => {
+                let ts = Local::now().format("%Y%m%d_%H%M%S");
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("config.json");
+                let bak_path = path.with_file_name(format!("{name}.bak.{ts}"));
+                let _ = fs::copy(path, &bak_path);
             }
-            return cfg;
+            Err(_) => {}
         }
     }
 
@@ -202,21 +249,25 @@ pub fn save_config(config: &AppConfig) -> AppResult<()> {
     save_config_to(config, &config_file_path())
 }
 
-fn write_file_atomic(path: &Path, contents: &str) -> AppResult<()> {
+pub(crate) fn write_file_atomic(path: &Path, contents: impl AsRef<[u8]>) -> AppResult<()> {
+    static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp",
+        "{}.{}.{}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("state.json")
+            .unwrap_or("state.json"),
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
     {
         use std::io::Write as _;
         let mut f = fs::File::create(&tmp_path)?;
-        if let Err(e) = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all()) {
+        if let Err(e) = f.write_all(contents.as_ref()).and_then(|()| f.sync_all()) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
@@ -344,7 +395,7 @@ pub fn list_photos(photo_dir: &Path) -> Vec<PhotoFileItem> {
             .and_then(|e| e.to_str())
             .map(str::to_lowercase)
             .unwrap_or_default();
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -362,7 +413,7 @@ pub fn list_photos(photo_dir: &Path) -> Vec<PhotoFileItem> {
         let (width, height) = if ext == "png" {
             read_png_dimensions(&path)
         } else {
-            (0, 0)
+            image::image_dimensions(&path).unwrap_or((0, 0))
         };
         items.push(PhotoFileItem {
             name,
@@ -420,8 +471,16 @@ mod tests {
         assert!(data.ends_with("ScrcpyCamStudio"));
         assert!(default_tools_dir()
             .ends_with(Path::new("ScrcpyCamStudio").join("tools").join("scrcpy")));
-        assert!(default_recordings_dir().ends_with("ScrcpyCamStudio"));
-        assert!(default_photos_dir().ends_with("ScrcpyCamStudio"));
+        let rec = default_recordings_dir();
+        assert!(
+            rec.ends_with("ScrcpyCamStudio")
+                || rec.ends_with(Path::new("ScrcpyCamStudio").join("recordings"))
+        );
+        let photos = default_photos_dir();
+        assert!(
+            photos.ends_with("ScrcpyCamStudio")
+                || photos.ends_with(Path::new("ScrcpyCamStudio").join("photos"))
+        );
     }
 
     #[test]
@@ -488,6 +547,54 @@ mod tests {
         assert_eq!(s.camera_ar, "16:9");
         assert_eq!(s.window_title, "LegacyCam");
         assert!(!s.color_grade.pro_mode_enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_before_falling_back_to_defaults() {
+        let dir = unique_temp_dir("corrupt_bak");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let rec_dir = dir.join("recordings");
+        fs::write(&cfg_path, "{broken json!!!").unwrap();
+        let loaded = load_config_from(&cfg_path, &rec_dir);
+        assert_eq!(loaded.theme_name, "oled");
+        let has_bak = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("config.json.bak.")
+        });
+        assert!(has_bak, "expected config.json.bak.* backup file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_open_path_allows_managed_dirs_and_repo_urls_only() {
+        let dir = unique_temp_dir("open_allow");
+        let inside = dir.join("allowed");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ok_file = inside.join("clip.mp4");
+        let bad_file = outside.join("secret.txt");
+        fs::write(&ok_file, b"ok").unwrap();
+        fs::write(&bad_file, b"nope").unwrap();
+
+        let allowed = vec![inside];
+        assert!(matches!(
+            validate_open_path(&ok_file.to_string_lossy(), &allowed),
+            Ok(OpenTarget::Path(_))
+        ));
+        assert!(validate_open_path(&bad_file.to_string_lossy(), &allowed).is_err());
+        assert!(matches!(
+            validate_open_path(
+                "https://github.com/VoidDarcy/ScrcpyCamStudio/releases/tag/v1.2.0",
+                &allowed
+            ),
+            Ok(OpenTarget::Url(_))
+        ));
+        assert!(validate_open_path("https://evil.example/payload.exe", &allowed).is_err());
+        assert!(validate_open_path("ms-msdt:/id PCWDiagnostic", &allowed).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

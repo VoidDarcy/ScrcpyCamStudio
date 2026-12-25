@@ -2,10 +2,19 @@ use crate::models::{AppConfig, ResolvedBinaries};
 use crate::platform;
 use crate::storage;
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::process::Command;
+
+static FFMPEG_MISSING_CACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn clear_tool_cache() {
+    FFMPEG_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
     let pref_scrcpy = config.scrcpy_path.clone();
@@ -15,7 +24,8 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
 
     let mut res = tokio::task::spawn_blocking(move || {
         let mut inner = ResolvedBinaries {
-            scrcpy_major: 3,
+            scrcpy_major: 0,
+            scrcpy_minor: 0,
             ..ResolvedBinaries::default()
         };
 
@@ -30,6 +40,8 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
         } else {
             "ffmpeg"
         };
+        let skip_ffmpeg_scan = pref_ffmpeg.trim().is_empty()
+            && FFMPEG_MISSING_CACHED.load(std::sync::atomic::Ordering::Relaxed);
 
         let (scrcpy_path, adb_path, ffmpeg_raw, obs_path) = std::thread::scope(|s| {
             let h_scrcpy_adb = s.spawn(|| {
@@ -43,8 +55,13 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
                 );
                 (scrcpy, scrcpy_dir, adb)
             });
-            let h_ffmpeg =
-                s.spawn(|| find_tool(exe_ffmpeg, &pref_ffmpeg, None, &["ffmpeg", "yt-dlp"]));
+            let h_ffmpeg = s.spawn(|| {
+                if skip_ffmpeg_scan {
+                    String::new()
+                } else {
+                    find_tool(exe_ffmpeg, &pref_ffmpeg, None, &["ffmpeg", "yt-dlp"])
+                }
+            });
             let h_obs = s.spawn(|| find_obs(&pref_obs));
 
             let (scrcpy, scrcpy_dir, adb) = h_scrcpy_adb.join().unwrap_or_default();
@@ -56,6 +73,11 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
                         ffmpeg = side.to_string_lossy().into_owned();
                     }
                 }
+            }
+            if ffmpeg.is_empty() {
+                FFMPEG_MISSING_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                FFMPEG_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let obs = h_obs.join().unwrap_or_default();
             (scrcpy, adb, ffmpeg, obs)
@@ -71,9 +93,10 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
     .unwrap_or_default();
 
     if !res.scrcpy_path.is_empty() && Path::new(&res.scrcpy_path).is_file() {
-        let (ver, major) = parse_scrcpy_version(&res.scrcpy_path).await;
+        let (ver, major, minor) = parse_scrcpy_version(&res.scrcpy_path).await;
         res.scrcpy_version = ver;
         res.scrcpy_major = major;
+        res.scrcpy_minor = minor;
     }
 
     res
@@ -147,7 +170,7 @@ pub fn find_tool(
     exe_name: &str,
     preferred: &str,
     sibling_dir: Option<&Path>,
-    folder_hints: &[&str],
+    #[cfg_attr(not(windows), allow(unused_variables))] folder_hints: &[&str],
 ) -> String {
     if !preferred.trim().is_empty() && Path::new(preferred.trim()).is_file() {
         return preferred.trim().to_string();
@@ -295,7 +318,7 @@ pub fn search_directory(
     None
 }
 
-async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
+async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32, i32) {
     static RX_VER: OnceLock<Option<Regex>> = OnceLock::new();
 
     let mut cmd = Command::new(scrcpy_path);
@@ -304,7 +327,7 @@ async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
 
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_millis(3500), cmd.output()).await
     else {
-        return (String::new(), 3);
+        return (String::new(), 0, 0);
     };
 
     let combined = format!(
@@ -323,9 +346,10 @@ async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32) {
             .get(3)
             .map(|m| format!(".{}", m.as_str()))
             .unwrap_or_default();
-        let major = maj_str.parse::<i32>().unwrap_or(3);
-        return (format!("{maj_str}.{min_str}{patch_str}"), major);
+        let major = maj_str.parse::<i32>().unwrap_or(0);
+        let minor = min_str.parse::<i32>().unwrap_or(0);
+        return (format!("{maj_str}.{min_str}{patch_str}"), major, minor);
     }
 
-    (String::new(), 3)
+    (String::new(), 0, 0)
 }

@@ -64,5 +64,5 @@ cargo test
 
 - **Unofficial Third-Party Tool**: Scrcpy Cam Studio is an independent companion GUI and is **not** affiliated with, endorsed by, or maintained by **Genymobile** (`scrcpy`) or the **OBS Project** (`OBS Studio`).
 - **External Dependencies Not Bundled**: Neither `scrcpy`, `adb`, `OBS Studio`, nor `ffmpeg` are baked into the binary; the built-in downloader fetches official `Genymobile/scrcpy` releases on user request under their respective licenses.
-- **Bundled Fonts**: `assets/fonts/` includes **Inter**, **Bricolage Grotesque**, and **Instrument Serif**, redistributed under the **SIL Open Font License 1.1** — see [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt).
+- **Bundled Fonts**: `ui/assets/fonts/` includes **Inter**, **Bricolage Grotesque**, and **Instrument Serif**, redistributed under the **SIL Open Font License 1.1** — see [`ui/assets/fonts/OFL.txt`](ui/assets/fonts/OFL.txt).
 - **Icons**: UI vector geometry follows **Google Material Symbols**, licensed under the **Apache License 2.0**.
