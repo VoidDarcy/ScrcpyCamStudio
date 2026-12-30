@@ -262,6 +262,10 @@ impl WindowFrameGrabber {
     ) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+
+    pub fn grab_rgba_mirror_packet(&mut self, _cam_hwnd: isize, _max_edge: u32) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 pub fn parse_wh(size: &str) -> Option<(i32, i32)> {

@@ -31,6 +31,7 @@ pub enum PhotoStreamEvent {
 pub struct AnnexBAssembler {
     buf: Vec<u8>,
     read_pos: usize,
+    scan_pos: usize,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     codec_triple: [u8; 3],
@@ -55,6 +56,7 @@ impl AnnexBAssembler {
         Self {
             buf: Vec::with_capacity(64 * 1024),
             read_pos: 0,
+            scan_pos: 0,
             sps: None,
             pps: None,
             codec_triple: [0x64, 0x00, 0x2A],
@@ -71,10 +73,12 @@ impl AnnexBAssembler {
         if self.read_pos >= self.buf.len() {
             self.buf.clear();
             self.read_pos = 0;
+            self.scan_pos = 0;
         } else if self.read_pos >= Self::COMPACT_THRESHOLD && self.read_pos * 2 >= self.buf.len() {
             self.buf.copy_within(self.read_pos.., 0);
             let remaining = self.buf.len() - self.read_pos;
             self.buf.truncate(remaining);
+            self.scan_pos = self.scan_pos.saturating_sub(self.read_pos);
             self.read_pos = 0;
         }
     }
@@ -90,29 +94,36 @@ impl AnnexBAssembler {
         if unread + chunk.len() > Self::MAX_BUFFER_BYTES {
             self.buf.clear();
             self.read_pos = 0;
+            self.scan_pos = 0;
             self.pending_au.clear();
             self.pending_is_key = false;
         }
         self.buf.extend_from_slice(chunk);
 
-        let Some((first_pos, _)) = find_start_code(&self.buf, self.read_pos) else {
+        let Some((mut cur_pos, mut sc_len)) = find_start_code(&self.buf, self.read_pos) else {
             // Retain trailing zeroes in case a start code straddles TCP reads.
             let len = self.buf.len().saturating_sub(self.read_pos);
             let keep = len.min(3);
             self.read_pos = self.buf.len().saturating_sub(keep);
+            self.scan_pos = self.read_pos;
             self.maybe_compact();
             return out;
         };
-        self.read_pos = first_pos;
+        self.read_pos = cur_pos;
 
-        while let Some((cur_pos, sc_len)) = find_start_code(&self.buf, self.read_pos) {
+        loop {
             let nal_start = cur_pos + sc_len;
-            let Some((next_pos, _)) = find_start_code(&self.buf, nal_start) else {
+            let search_from = self.scan_pos.max(nal_start);
+            let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, search_from) else {
+                // Retain up to 3 bytes before end so start codes straddling chunks match next push.
+                self.scan_pos = self.buf.len().saturating_sub(3).max(nal_start);
                 break;
             };
-            let nal = self.buf[nal_start..next_pos].to_vec();
-            self.read_pos = next_pos;
-            self.handle_nal(&nal, &mut out);
+            self.handle_nal_range(nal_start, next_pos, &mut out);
+            cur_pos = next_pos;
+            sc_len = next_sc_len;
+            self.read_pos = cur_pos;
+            self.scan_pos = cur_pos + sc_len;
         }
         self.maybe_compact();
 
@@ -123,27 +134,36 @@ impl AnnexBAssembler {
         let mut out = Vec::new();
         if let Some((cur_pos, sc_len)) = find_start_code(&self.buf, self.read_pos) {
             let start = cur_pos + sc_len;
-            if start < self.buf.len() {
-                let tail = self.buf[start..].to_vec();
-                self.buf.clear();
-                self.read_pos = 0;
-                self.handle_nal(&tail, &mut out);
+            let end = self.buf.len();
+            if start < end {
+                self.handle_nal_range(start, end, &mut out);
             }
         }
+        self.buf.clear();
+        self.read_pos = 0;
+        self.scan_pos = 0;
         self.flush_au(&mut out);
         out
     }
 
-    fn handle_nal(&mut self, nal: &[u8], out: &mut Vec<Vec<u8>>) {
-        if nal.is_empty() {
+    fn handle_nal_range(&mut self, nal_start: usize, nal_end: usize, out: &mut Vec<Vec<u8>>) {
+        if nal_start >= nal_end || nal_end > self.buf.len() {
             return;
         }
-        let nal_type = nal[0] & 0x1F;
+        let nal_header = self.buf[nal_start];
+        let nal_type = nal_header & 0x1F;
         match nal_type {
             7 => {
                 // SPS
                 self.flush_au(out);
-                self.sps = Some(nal.to_vec());
+                let nal = &self.buf[nal_start..nal_end];
+                match self.sps.as_mut() {
+                    Some(buf) => {
+                        buf.clear();
+                        buf.extend_from_slice(nal);
+                    }
+                    None => self.sps = Some(nal.to_vec()),
+                }
                 if nal.len() >= 4 {
                     self.codec_triple = [nal[1], nal[2], nal[3]];
                 }
@@ -151,14 +171,22 @@ impl AnnexBAssembler {
             8 => {
                 // PPS
                 self.flush_au(out);
-                self.pps = Some(nal.to_vec());
+                let nal = &self.buf[nal_start..nal_end];
+                match self.pps.as_mut() {
+                    Some(buf) => {
+                        buf.clear();
+                        buf.extend_from_slice(nal);
+                    }
+                    None => self.pps = Some(nal.to_vec()),
+                }
             }
             6 | 9 => {
                 // SEI / AUD boundary
                 self.flush_au(out);
             }
             1..=5 => {
-                let first_mb_zero = nal.len() >= 2 && (nal[1] & 0x80) != 0;
+                let nal_len = nal_end - nal_start;
+                let first_mb_zero = nal_len >= 2 && (self.buf[nal_start + 1] & 0x80) != 0;
                 let is_idr = nal_type == 5;
                 if !self.pending_au.is_empty()
                     && (first_mb_zero || (is_idr && !self.pending_is_key))
@@ -168,9 +196,10 @@ impl AnnexBAssembler {
                 if is_idr {
                     self.pending_is_key = true;
                 }
-                if self.pending_au.len() + 4 + nal.len() <= Self::MAX_AU_BYTES {
+                if self.pending_au.len() + 4 + nal_len <= Self::MAX_AU_BYTES {
                     self.pending_au.extend_from_slice(&[0, 0, 0, 1]);
-                    self.pending_au.extend_from_slice(nal);
+                    self.pending_au
+                        .extend_from_slice(&self.buf[nal_start..nal_end]);
                 }
             }
             _ => {}
@@ -304,19 +333,27 @@ impl FramedPacketDecoder {
     }
 }
 
-fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    if data.len() < from + 3 {
+pub(crate) fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let len = data.len();
+    if len.saturating_sub(from) < 3 {
         return None;
     }
     let mut i = from + 2;
-    while i < data.len() {
-        if data[i] == 1 && data[i - 1] == 0 && data[i - 2] == 0 {
-            if i >= from + 3 && data[i - 3] == 0 {
-                return Some((i - 3, 4));
+    while i < len {
+        let b = data[i];
+        if b > 1 {
+            i += 3;
+        } else if b == 1 {
+            if data[i - 1] == 0 && data[i - 2] == 0 {
+                if i >= from + 3 && data[i - 3] == 0 {
+                    return Some((i - 3, 4));
+                }
+                return Some((i - 2, 3));
             }
-            return Some((i - 2, 3));
+            i += 3;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     None
 }
@@ -560,8 +597,8 @@ impl PhotoStreamManager {
         let auth_token = crate::window_mirror::generate_ws_token()?;
         let ws_url = format!("ws://127.0.0.1:{ws_port}/?token={auth_token}");
 
-        let (frame_tx, _) = broadcast::channel::<Vec<u8>>(32);
-        let last_keyframe: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let (frame_tx, _) = broadcast::channel::<Arc<Vec<u8>>>(32);
+        let last_keyframe: Arc<Mutex<Option<Arc<Vec<u8>>>>> = Arc::new(Mutex::new(None));
 
         let ws_task = {
             let expected = auth_token.clone();
@@ -569,6 +606,7 @@ impl PhotoStreamManager {
             let kf_cache = last_keyframe.clone();
             tokio::spawn(async move {
                 while let Ok((stream, _)) = ws_listener.accept().await {
+                    let _ = stream.set_nodelay(true);
                     let tok = expected.clone();
                     let mut rx = bcast.subscribe();
                     let kf = kf_cache.clone();
@@ -604,14 +642,14 @@ impl PhotoStreamManager {
                         };
                         let initial = { kf.lock().await.clone() };
                         if let Some(bytes) = initial {
-                            if ws.send(Message::Binary(bytes)).await.is_err() {
+                            if ws.send(Message::Binary((*bytes).clone())).await.is_err() {
                                 return;
                             }
                         }
                         loop {
                             match rx.recv().await {
                                 Ok(bytes) => {
-                                    if ws.send(Message::Binary(bytes)).await.is_err() {
+                                    if ws.send(Message::Binary((*bytes).clone())).await.is_err() {
                                         break;
                                     }
                                 }
@@ -763,7 +801,7 @@ impl PhotoStreamManager {
         let dev_cleanup = device_args.clone();
 
         let reader_task = tokio::spawn(async move {
-            let mut stream = tcp_stream;
+            let mut stream = BufReader::with_capacity(64 * 1024, tcp_stream);
             let mut decoder = FramedPacketDecoder::new();
             let mut hdr = [0u8; 12];
             let mut payload = Vec::with_capacity(64 * 1024);
@@ -771,7 +809,7 @@ impl PhotoStreamManager {
             loop {
                 let hdr_res = tokio::select! {
                     () = shutdown_rx.notified() => {
-                        let _ = stream.shutdown().await;
+                        let _ = stream.get_mut().shutdown().await;
                         break;
                     }
                     res = stream.read_exact(&mut hdr) => res,
@@ -789,7 +827,7 @@ impl PhotoStreamManager {
                 payload.resize(pkt_len, 0);
                 let body_res = tokio::select! {
                     () = shutdown_rx.notified() => {
-                        let _ = stream.shutdown().await;
+                        let _ = stream.get_mut().shutdown().await;
                         break;
                     }
                     res = stream.read_exact(&mut payload) => res,
@@ -798,13 +836,14 @@ impl PhotoStreamManager {
                     break;
                 }
                 if let Some(pkt) = decoder.push_packet(pts_flags, &payload) {
+                    let pkt = Arc::new(pkt);
                     if pkt.first().copied() == Some(1) {
-                        *last_keyframe.lock().await = Some(pkt.clone());
+                        *last_keyframe.lock().await = Some(Arc::clone(&pkt));
                     }
                     let _ = frame_tx.send(pkt);
                 }
                 if stop_flag.load(Ordering::Relaxed) {
-                    let _ = stream.shutdown().await;
+                    let _ = stream.get_mut().shutdown().await;
                     break;
                 }
             }
@@ -1057,6 +1096,7 @@ async fn connect_and_await_first_byte(
         match tokio::time::timeout(step_timeout, TcpStream::connect(("127.0.0.1", port))).await {
             Ok(Ok(mut s)) => match tokio::time::timeout(step_timeout, s.readable()).await {
                 Ok(Ok(())) => {
+                    let _ = s.set_nodelay(true);
                     let rem = deadline
                         .saturating_duration_since(tokio::time::Instant::now())
                         .min(Duration::from_millis(1500));
@@ -1376,5 +1416,91 @@ mod tests {
         assert!(sanitize_server_arg("a b").is_err());
         assert!(sanitize_server_arg("a\nb").is_err());
         assert!(sanitize_server_arg("a|b").is_err());
+    }
+
+    #[test]
+    fn find_start_code_handles_3byte_4byte_consecutive_zeros_and_skips() {
+        assert_eq!(find_start_code(&[0, 0, 1, 0x65], 0), Some((0, 3)));
+        assert_eq!(find_start_code(&[0, 0, 0, 1, 0x65], 0), Some((0, 4)));
+        assert_eq!(find_start_code(&[0, 0, 0, 0, 1, 0x65], 0), Some((1, 4)));
+        assert_eq!(find_start_code(&[0, 0, 0, 0, 0, 1, 0x65], 0), Some((2, 4)));
+        assert_eq!(
+            find_start_code(&[0x55, 0x01, 0x00, 0x00, 0x01, 0x41], 0),
+            Some((2, 3))
+        );
+        assert_eq!(
+            find_start_code(&[0x55, 0x01, 0x00, 0x00, 0x00, 0x01, 0x41], 0),
+            Some((2, 4))
+        );
+        assert_eq!(
+            find_start_code(&[0xFF, 0xFE, 0x01, 0x02, 0x00, 0x01, 0x00, 0x00, 0x01], 0),
+            Some((6, 3))
+        );
+        assert_eq!(find_start_code(&[0x00, 0x00], 0), None);
+        assert_eq!(find_start_code(&[0x00, 0x00, 0x00], 0), None);
+        // Searching with offset right before a 4-byte start code must report (from, 4)
+        assert_eq!(
+            find_start_code(&[0x99, 0x00, 0x00, 0x00, 0x01, 0x65], 1),
+            Some((1, 4))
+        );
+        // Searching starting inside trailing bytes of a previous NAL
+        assert_eq!(
+            find_start_code(&[0x00, 0x00, 0x01, 0x67, 0x00, 0x00, 0x00, 0x01, 0x68], 3),
+            Some((4, 4))
+        );
+        // Every byte position with non-zero filler followed by 3-byte and 4-byte start codes
+        for pad in 0..16usize {
+            let mut v3 = vec![0x42u8; pad];
+            v3.extend_from_slice(&[0, 0, 1, 0x41]);
+            assert_eq!(find_start_code(&v3, 0), Some((pad, 3)));
+
+            let mut v4 = vec![0x42u8; pad];
+            v4.extend_from_slice(&[0, 0, 0, 1, 0x41]);
+            assert_eq!(find_start_code(&v4, 0), Some((pad, 4)));
+        }
+        // Consecutive false 0x01 bytes and stray zeros before real start code
+        let tricky = [
+            0x01, 0x00, 0x01, 0x02, 0x01, 0x00, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x65,
+        ];
+        assert_eq!(find_start_code(&tricky, 0), Some((15, 4)));
+    }
+
+    #[test]
+    fn annex_b_assembler_chunk_split_equivalence() {
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xAA, 0xBB, 0x00]); // leading garbage + stray zero
+        full.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0xD9]); // SPS (with internal zero)
+        full.extend_from_slice(&[0, 0, 1, 0x68, 0xEE, 0x0D, 0x8B]); // PPS (3-byte sc)
+        full.extend_from_slice(&[0, 0, 0, 0, 1, 0x65, 0x88, 0x00, 0x00, 0x02, 0x11]); // IDR with 5-byte leading zeros & false 00 00 02
+        full.extend((0..5000usize).map(|i| {
+            if i % 73 == 0 {
+                0
+            } else {
+                ((i * 19) % 251 + 1) as u8
+            }
+        }));
+        full.extend_from_slice(&[0, 0, 1, 0x41, 0x9A, 0x00, 0x00]); // P-frame ending with 00 00
+        full.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9B, 0x55, 0x66]); // Next P-frame (4-byte sc after 00 00!)
+        full.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]); // AUD
+        full.extend_from_slice(&[0, 0, 1, 0x41, 0x9C, 0x00, 0x00, 0x00]); // Trailing P-frame ending with 00 00 00
+
+        let run_chunked = |chunk_size: usize| -> Vec<Vec<u8>> {
+            let mut asm = AnnexBAssembler::new();
+            let mut out = Vec::new();
+            for chunk in full.chunks(chunk_size) {
+                out.extend(asm.push(chunk));
+            }
+            out.extend(asm.flush());
+            out
+        };
+
+        let expected = run_chunked(full.len());
+        assert_eq!(expected.len(), 4);
+        assert_eq!(run_chunked(1), expected);
+        assert_eq!(run_chunked(2), expected);
+        assert_eq!(run_chunked(3), expected);
+        assert_eq!(run_chunked(7), expected);
+        assert_eq!(run_chunked(4096), expected);
     }
 }
