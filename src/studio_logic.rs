@@ -16,9 +16,7 @@ pub fn evaluate_heavy_changes(
 }
 
 pub fn compute_output_preview(record_dir: &str, settings: &StudioSettings) -> String {
-    let mut dummy = settings.clone();
-    dummy.record_enabled = true;
-    command_builder::resolve_record_path(&dummy, record_dir, Local::now())
+    command_builder::resolve_record_path(settings, record_dir, Local::now())
 }
 
 pub fn sanitize_hex_bg(raw: &str) -> String {

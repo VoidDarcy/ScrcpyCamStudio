@@ -1,5 +1,5 @@
 use super::helpers::{start_session_internal, stop_session_internal};
-use super::state::BackendState;
+use super::state::{persist_config_snapshot_blocking, BackendState};
 use crate::platform;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -106,7 +106,7 @@ pub fn init_tray(app: &tauri::App) -> Result<(), String> {
                 }
                 tauri::async_runtime::spawn(async move {
                     platform::clear_host_dock_lock();
-                    {
+                    let config_snap = {
                         let mut g = st.inner.lock().await;
                         g.tray_force_quit = true;
                         g.user_requested_stop = true;
@@ -125,7 +125,13 @@ pub fn init_tray(app: &tauri::App) -> Result<(), String> {
                         if let Some(mut qr) = g.active_qr.take() {
                             qr.zeroize();
                         }
-                        g.save_config_quiet();
+                        g.take_config_snapshot()
+                    };
+                    if let Some((cfg, gen)) = config_snap {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            persist_config_snapshot_blocking(cfg, gen, true);
+                        })
+                        .await;
                     }
                     st.window_mirror_mgr.stop().await;
                     st.photo_stream_mgr.stop().await;

@@ -71,32 +71,41 @@ pub async fn update_settings(
     mut settings: StudioSettings,
     save_disk: bool,
 ) -> Result<SettingsUpdateAck, String> {
-    let mut g = state.inner.lock().await;
-    if g.is_running && !g.launched_without_obs && settings.camera_mode == CameraMode::Photo {
-        settings.camera_mode = CameraMode::Video;
-    }
-    g.settings = settings;
-    g.has_pending_heavy_changes =
-        evaluate_heavy_changes(&g.settings, g.live_applied_settings.as_ref(), g.is_running);
-    if save_disk {
-        if g.config.remember_per_device {
-            let active_serial = if !g.settings.serial.trim().is_empty() {
-                g.settings.serial.trim().to_string()
-            } else {
-                g.detected_serial.trim().to_string()
-            };
-            if !active_serial.is_empty() {
-                let profile = capture_device_profile(&g.settings);
-                g.config.device_profiles.insert(active_serial, profile);
-            }
+    let (ack, config_snap) = {
+        let mut g = state.inner.lock().await;
+        if g.is_running && !g.launched_without_obs && settings.camera_mode == CameraMode::Photo {
+            settings.camera_mode = CameraMode::Video;
         }
-        g.save_config_quiet();
+        g.settings = settings;
+        g.has_pending_heavy_changes =
+            evaluate_heavy_changes(&g.settings, g.live_applied_settings.as_ref(), g.is_running);
+        let config_snap = if save_disk {
+            if g.config.remember_per_device {
+                let active_serial = if !g.settings.serial.trim().is_empty() {
+                    g.settings.serial.trim().to_string()
+                } else {
+                    g.detected_serial.trim().to_string()
+                };
+                if !active_serial.is_empty() {
+                    let profile = capture_device_profile(&g.settings);
+                    g.config.device_profiles.insert(active_serial, profile);
+                }
+            }
+            g.take_config_snapshot()
+        } else {
+            None
+        };
+        let ack = SettingsUpdateAck {
+            command_preview: g.build_command_preview(),
+            has_pending_heavy_changes: g.has_pending_heavy_changes,
+            output_preview: compute_output_preview(&g.effective_record_dir(), &g.settings),
+        };
+        (ack, config_snap)
+    };
+    if let Some((cfg, gen)) = config_snap {
+        spawn_persist_config_snapshot(cfg, gen);
     }
-    Ok(SettingsUpdateAck {
-        command_preview: g.build_command_preview(),
-        has_pending_heavy_changes: g.has_pending_heavy_changes,
-        output_preview: compute_output_preview(&g.effective_record_dir(), &g.settings),
-    })
+    Ok(ack)
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]

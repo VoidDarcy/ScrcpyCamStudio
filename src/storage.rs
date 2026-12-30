@@ -1,8 +1,10 @@
 use crate::error::AppResult;
 use crate::models::{AppConfig, PhotoFileItem, PresetItem, RecordingFileItem};
 use chrono::{DateTime, Local};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub fn app_root_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -368,6 +370,88 @@ pub fn save_custom_presets_to(presets: &[PresetItem], path: &Path) -> AppResult<
     write_file_atomic(path, &json)
 }
 
+const PHOTO_DIM_CACHE_MAX_ENTRIES: usize = 4096;
+type PhotoDimCacheEntry = (u64, u64, Option<(u32, u32)>, DateTime<Local>);
+type PhotoDimCacheMap = HashMap<PathBuf, PhotoDimCacheEntry>;
+
+fn photo_dim_cache() -> &'static Mutex<PhotoDimCacheMap> {
+    static CACHE: OnceLock<Mutex<PhotoDimCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+fn system_time_to_nanos_u64(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+#[inline]
+fn pathbuf_into_string_lossy(path: PathBuf) -> String {
+    path.into_os_string()
+        .into_string()
+        .unwrap_or_else(|os| os.to_string_lossy().into_owned())
+}
+
+#[inline]
+fn recording_ext_from_name(name: &str) -> Option<&'static str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("mp4") {
+        Some("mp4")
+    } else if ext.eq_ignore_ascii_case("mkv") {
+        Some("mkv")
+    } else if ext.eq_ignore_ascii_case("mov") {
+        Some("mov")
+    } else if ext.eq_ignore_ascii_case("webm") {
+        Some("webm")
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn photo_ext_from_name(name: &str) -> Option<&'static str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("png") {
+        Some("png")
+    } else if ext.eq_ignore_ascii_case("jpg") {
+        Some("jpg")
+    } else if ext.eq_ignore_ascii_case("jpeg") {
+        Some("jpeg")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn read_dir_or_create(dir: &Path) -> Option<fs::ReadDir> {
+    match fs::read_dir(dir) {
+        Ok(rd) => Some(rd),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = fs::create_dir_all(dir);
+            fs::read_dir(dir).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn entry_file_metadata(entry: &fs::DirEntry) -> Option<fs::Metadata> {
+    let meta = entry.metadata().ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::metadata(entry.path()).ok()?;
+        target.is_file().then_some(target)
+    } else {
+        meta.is_file().then_some(meta)
+    }
+}
+
 pub fn list_recordings(record_dir: &str) -> Vec<RecordingFileItem> {
     let dir = if record_dir.trim().is_empty() {
         default_recordings_dir()
@@ -376,116 +460,169 @@ pub fn list_recordings(record_dir: &str) -> Vec<RecordingFileItem> {
     };
 
     let mut items = Vec::new();
-    let _ = fs::create_dir_all(&dir);
-    let Ok(entries) = fs::read_dir(&dir) else {
+    let Some(entries) = read_dir_or_create(&dir) else {
         return items;
     };
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let file_name_os = entry.file_name();
+        let Some(name_str) = file_name_os.to_str() else {
             continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_lowercase)
-            .unwrap_or_default();
-        if !matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "webm") {
+        };
+        let Some(ext) = recording_ext_from_name(name_str) else {
             continue;
-        }
-        let Ok(meta) = entry.metadata() else {
+        };
+        let Some(meta) = entry_file_metadata(&entry) else {
             continue;
         };
         let modified: DateTime<Local> = meta
             .modified()
             .map(DateTime::<Local>::from)
             .unwrap_or_else(|_| Local::now());
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
+        let name = file_name_os
+            .into_string()
+            .unwrap_or_else(|os| os.to_string_lossy().into_owned());
         items.push(RecordingFileItem {
             name,
-            full_path: path.to_string_lossy().into_owned(),
-            extension: ext,
+            full_path: pathbuf_into_string_lossy(entry.path()),
+            extension: ext.to_string(),
             size_bytes: meta.len(),
             modified_at: modified,
         });
     }
 
-    items.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
+    items.sort_unstable_by_key(|a| std::cmp::Reverse(a.modified_at));
     items
 }
 
-fn read_png_dimensions(path: &Path) -> (u32, u32) {
-    let Ok(file) = fs::File::open(path) else {
-        return (0, 0);
-    };
+fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let mut file = fs::File::open(path).ok()?;
     let mut header = [0u8; 24];
     use std::io::Read as _;
-    let mut reader = std::io::BufReader::new(file);
-    if reader.read_exact(&mut header).is_err() {
-        return (0, 0);
+    if file.read_exact(&mut header).is_err() {
+        return None;
     }
     if &header[..8] != b"\x89PNG\r\n\x1a\n" || &header[12..16] != b"IHDR" {
-        return (0, 0);
+        return None;
     }
     let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
     let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
-    (w, h)
+    Some((w, h))
 }
 
 pub fn list_photos(photo_dir: &Path) -> Vec<PhotoFileItem> {
-    let mut items = Vec::new();
-    let _ = fs::create_dir_all(photo_dir);
-    let Ok(entries) = fs::read_dir(photo_dir) else {
-        return items;
+    let Some(entries) = read_dir_or_create(photo_dir) else {
+        return Vec::new();
     };
 
+    struct PendingPhoto {
+        path: PathBuf,
+        name: String,
+        ext: &'static str,
+        size_bytes: u64,
+        mtime: Option<std::time::SystemTime>,
+        modified_nanos: u64,
+        modified_at: Option<DateTime<Local>>,
+        dims: Option<Option<(u32, u32)>>,
+    }
+
+    let mut pending = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_lowercase)
-            .unwrap_or_default();
-        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
+        let file_name_os = entry.file_name();
+        let Some(name_str) = file_name_os.to_str() else {
             continue;
         };
-        let modified: DateTime<Local> = meta
-            .modified()
-            .map(DateTime::<Local>::from)
-            .unwrap_or_else(|_| Local::now());
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let (width, height) = if ext == "png" {
-            read_png_dimensions(&path)
-        } else {
-            image::image_dimensions(&path).unwrap_or((0, 0))
+        let Some(ext) = photo_ext_from_name(name_str) else {
+            continue;
         };
-        items.push(PhotoFileItem {
+        let Some(meta) = entry_file_metadata(&entry) else {
+            continue;
+        };
+        let mtime = meta.modified().ok();
+        let modified_nanos = mtime.map_or(0, system_time_to_nanos_u64);
+        let name = file_name_os
+            .into_string()
+            .unwrap_or_else(|os| os.to_string_lossy().into_owned());
+        pending.push(PendingPhoto {
+            path: entry.path(),
             name,
-            full_path: path.to_string_lossy().into_owned(),
-            extension: ext,
-            width,
-            height,
+            ext,
             size_bytes: meta.len(),
-            modified_at: modified,
+            mtime,
+            modified_nanos,
+            modified_at: None,
+            dims: None,
         });
     }
 
-    items.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
+    if pending.is_empty() {
+        return Vec::new();
+    }
+
+    // Batch-resolve cached dimensions and localized timestamps under a single lock acquisition
+    let mut miss_indices = Vec::new();
+    if let Ok(cache) = photo_dim_cache().lock() {
+        for (idx, p) in pending.iter_mut().enumerate() {
+            if let Some(&(cached_mtime, cached_len, cached_dims, cached_dt)) = cache.get(&p.path) {
+                if cached_mtime == p.modified_nanos && cached_len == p.size_bytes {
+                    p.dims = Some(cached_dims);
+                    p.modified_at = Some(cached_dt);
+                    continue;
+                }
+            }
+            miss_indices.push(idx);
+        }
+    } else {
+        miss_indices.extend(0..pending.len());
+    }
+
+    // Read headers only for cache misses, outside the cache lock
+    if !miss_indices.is_empty() {
+        let mut resolved = Vec::with_capacity(miss_indices.len());
+        for &idx in &miss_indices {
+            let p = &mut pending[idx];
+            let dims = if p.ext == "png" {
+                read_png_dimensions(&p.path)
+            } else {
+                image::image_dimensions(&p.path).ok()
+            };
+            let dt = p
+                .mtime
+                .map(DateTime::<Local>::from)
+                .unwrap_or_else(Local::now);
+            p.dims = Some(dims);
+            p.modified_at = Some(dt);
+            resolved.push((p.path.clone(), p.modified_nanos, p.size_bytes, dims, dt));
+        }
+
+        if let Ok(mut cache) = photo_dim_cache().lock() {
+            if cache.len() + resolved.len() > PHOTO_DIM_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+            for (path, mtime, len, dims, dt) in resolved {
+                cache.insert(path, (mtime, len, dims, dt));
+            }
+        }
+    }
+
+    let mut items: Vec<PhotoFileItem> = pending
+        .into_iter()
+        .map(|p| {
+            let (width, height) = p.dims.flatten().unwrap_or((0, 0));
+            let modified_at = p.modified_at.unwrap_or_else(Local::now);
+            PhotoFileItem {
+                name: p.name,
+                full_path: pathbuf_into_string_lossy(p.path),
+                extension: p.ext.to_string(),
+                width,
+                height,
+                size_bytes: p.size_bytes,
+                modified_at,
+            }
+        })
+        .collect();
+
+    items.sort_unstable_by_key(|a| std::cmp::Reverse(a.modified_at));
     items
 }
 
@@ -737,5 +874,51 @@ mod tests {
             "icon"
         )
         .is_err());
+    }
+
+    #[test]
+    fn list_photos_invalidates_dimension_cache_when_file_changes() {
+        fn write_png(path: &Path, w: u32, h: u32, fill: u8) {
+            let file = fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(file, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels = vec![fill; (w as usize) * (h as usize) * 4];
+            writer.write_image_data(&pixels).unwrap();
+        }
+
+        let dir = unique_temp_dir("photo_cache_invalidation");
+        fs::create_dir_all(&dir).unwrap();
+        let png_path = dir.join("Photo_cache_test.png");
+
+        // Initial 4x2 PNG -> populates cache
+        write_png(&png_path, 4, 2, 100);
+        let first = list_photos(&dir);
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].width, first[0].height), (4, 2));
+
+        // Second call hits cache
+        let cached = list_photos(&dir);
+        assert_eq!((cached[0].width, cached[0].height), (4, 2));
+
+        // Overwrite with different dimensions & file size -> cache must invalidate
+        write_png(&png_path, 16, 10, 200);
+        let resized = list_photos(&dir);
+        assert_eq!((resized[0].width, resized[0].height), (16, 10));
+
+        // Overwrite with transposed dimensions (10x16, potentially identical byte length) and bumped mtime
+        write_png(&png_path, 10, 16, 200);
+        let bumped_time = SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&png_path)
+            .unwrap()
+            .set_modified(bumped_time)
+            .unwrap();
+        let transposed = list_photos(&dir);
+        assert_eq!((transposed[0].width, transposed[0].height), (10, 16));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

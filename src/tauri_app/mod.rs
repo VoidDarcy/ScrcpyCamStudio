@@ -97,6 +97,8 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
         closing_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         global_shortcuts_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         is_tour_mode,
+        dock_sync_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dock_sync_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     let backend_setup = backend.clone();
@@ -603,82 +605,84 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
 
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            let h = window.app_handle().clone();
-            let st = window.state::<BackendState>().inner().clone();
-            match event {
-                WindowEvent::Resized(_) => {
-                    let maximized = window.is_maximized().unwrap_or(false);
-                    let fullscreen = window.is_fullscreen().unwrap_or(false);
-                    let _ = h.emit(
-                        "studio://window-state",
-                        WindowStatePayload {
-                            maximized,
-                            fullscreen,
-                        },
-                    );
-                    tauri::async_runtime::spawn(async move {
-                        sync_dock_now(&h, &st).await;
-                        st.dock_notify.notify_one();
-                    });
-                }
-                WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
-                    tauri::async_runtime::spawn(async move {
-                        sync_dock_now(&h, &st).await;
-                        st.dock_notify.notify_one();
-                    });
-                }
-                WindowEvent::CloseRequested { api, .. } => {
-                    let hide_to_tray = st
-                        .minimize_to_tray_on_close
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        && !st
-                            .tray_force_quit
-                            .load(std::sync::atomic::Ordering::Acquire)
-                        && !st.is_tour_mode;
-                    if hide_to_tray {
-                        api.prevent_close();
-                        let _ = window.hide();
-                        return;
-                    }
-                    api.prevent_close();
-                    if st
-                        .closing_in_progress
-                        .swap(true, std::sync::atomic::Ordering::AcqRel)
-                    {
-                        return;
-                    }
-                    platform::clear_host_dock_lock();
-                    tauri::async_runtime::spawn(async move {
-                        {
-                            let mut g = st.inner.lock().await;
-                            g.user_requested_stop = true;
-                            if let Some(flag) = g.reconnect_cancel.take() {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            if let Some(flag) = g.export_cancel.take() {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            if let Some(flag) = g.qr_cancel.take() {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            if let Some(mut handle) = g.mdns_handle.take() {
-                                handle.stop();
-                            }
-                            if let Some(mut qr) = g.active_qr.take() {
-                                qr.zeroize();
-                            }
-                            g.save_config_quiet();
-                        }
-                        st.window_mirror_mgr.stop().await;
-                        st.photo_stream_mgr.stop().await;
-                        st.scrcpy_mgr.stop().await;
-                        st.obs_ws.disconnect().await;
-                        h.exit(0);
-                    });
-                }
-                _ => {}
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Resized(_) => {
+                let h = window.app_handle();
+                let st = window.state::<BackendState>();
+                let maximized = window.is_maximized().unwrap_or(false);
+                let fullscreen = window.is_fullscreen().unwrap_or(false);
+                let _ = h.emit(
+                    "studio://window-state",
+                    WindowStatePayload {
+                        maximized,
+                        fullscreen,
+                    },
+                );
+                schedule_dock_sync(h, st.inner());
             }
+            WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
+                let h = window.app_handle();
+                let st = window.state::<BackendState>();
+                schedule_dock_sync(h, st.inner());
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                let h = window.app_handle().clone();
+                let st = window.state::<BackendState>().inner().clone();
+                let hide_to_tray = st
+                    .minimize_to_tray_on_close
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    && !st
+                        .tray_force_quit
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    && !st.is_tour_mode;
+                if hide_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
+                api.prevent_close();
+                if st
+                    .closing_in_progress
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return;
+                }
+                platform::clear_host_dock_lock();
+                tauri::async_runtime::spawn(async move {
+                    let config_snap = {
+                        let mut g = st.inner.lock().await;
+                        g.user_requested_stop = true;
+                        if let Some(flag) = g.reconnect_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(flag) = g.export_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(flag) = g.qr_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if let Some(mut handle) = g.mdns_handle.take() {
+                            handle.stop();
+                        }
+                        if let Some(mut qr) = g.active_qr.take() {
+                            qr.zeroize();
+                        }
+                        g.take_config_snapshot()
+                    };
+                    if let Some((cfg, gen)) = config_snap {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            persist_config_snapshot_blocking(cfg, gen, true);
+                        })
+                        .await;
+                    }
+                    st.window_mirror_mgr.stop().await;
+                    st.photo_stream_mgr.stop().await;
+                    st.scrcpy_mgr.stop().await;
+                    st.obs_ws.disconnect().await;
+                    h.exit(0);
+                });
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::session::bootstrap_state,

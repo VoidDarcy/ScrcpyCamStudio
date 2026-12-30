@@ -1,11 +1,10 @@
 use crate::models::{
     CameraInfo, CameraMode, CameraSizeEntry, SizingMode, StudioSettings, TorchMode,
 };
-use chrono::{DateTime, Local};
-use regex::{NoExpand, Regex, RegexBuilder};
+use chrono::{DateTime, Datelike as _, Local, Timelike as _};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuiltCommand {
@@ -796,45 +795,27 @@ pub fn settings_require_restart(
 }
 
 pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<Local>) -> String {
-    let date_str = now.format("%Y-%m-%d").to_string();
-    let time_str = now.format("%H-%M-%S").to_string();
-    let preset_raw = if s.preset_slug.trim().is_empty() {
-        "scrcpy"
-    } else {
-        &s.preset_slug
-    };
-    let preset_slug = sanitize_slug(preset_raw, false);
-
-    let res_raw = if s.camera_size.trim().is_empty() {
-        if s.camera_ar.trim().is_empty() {
-            "auto"
-        } else {
-            &s.camera_ar
-        }
-    } else {
-        &s.camera_size
-    };
-    let res_slug = sanitize_slug(res_raw, true);
-    let fps_slug = if s.camera_fps > 0 {
-        format!("{}fps", s.camera_fps)
-    } else {
-        "auto".to_string()
-    };
-
     let tmpl = if s.record_filename_template.trim().is_empty() {
         "YT_{date}_{time}"
     } else {
         &s.record_filename_template
     };
 
-    let mut name = replace_case_insensitive(tmpl, "{date}", &date_str);
-    name = replace_case_insensitive(&name, "{time}", &time_str);
-    name = replace_case_insensitive(&name, "{preset}", &preset_slug);
-    name = replace_case_insensitive(&name, "{res}", &res_slug);
-    name = replace_case_insensitive(&name, "{fps}", &fps_slug);
-    name = sanitize_filename(&name);
+    let mut name = render_recording_filename_template(tmpl, s, now);
+    if needs_filename_sanitization(&name) {
+        name = sanitize_filename(&name);
+    }
     if name.is_empty() {
-        name = format!("YT_{date_str}_{time_str}");
+        let _ = write!(
+            name,
+            "YT_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+            now.year(),
+            now.month(),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
     }
 
     let ext = if s.record_format == "mkv" {
@@ -842,7 +823,7 @@ pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<L
     } else {
         ".mp4"
     };
-    if !name.to_lowercase().ends_with(ext) {
+    if !ends_with_ascii_ci(&name, ext) {
         name.push_str(ext);
     }
 
@@ -852,6 +833,86 @@ pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<L
         record_dir.trim()
     };
     Path::new(base).join(name).to_string_lossy().into_owned()
+}
+
+fn render_recording_filename_template(
+    tmpl: &str,
+    s: &StudioSettings,
+    now: DateTime<Local>,
+) -> String {
+    let bytes = tmpl.as_bytes();
+    let mut out = String::with_capacity(tmpl.len() + 32);
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let rest = &bytes[i..];
+            if starts_with_ascii_ci(rest, b"{date}") {
+                out.push_str(&tmpl[last..i]);
+                let _ = write!(out, "{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
+                i += 6;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{time}") {
+                out.push_str(&tmpl[last..i]);
+                let _ = write!(
+                    out,
+                    "{:02}-{:02}-{:02}",
+                    now.hour(),
+                    now.minute(),
+                    now.second()
+                );
+                i += 6;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{preset}") {
+                out.push_str(&tmpl[last..i]);
+                let preset_raw = if s.preset_slug.trim().is_empty() {
+                    "scrcpy"
+                } else {
+                    &s.preset_slug
+                };
+                push_sanitized_slug(&mut out, preset_raw);
+                i += 8;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{res}") {
+                out.push_str(&tmpl[last..i]);
+                let res_raw = if s.camera_size.trim().is_empty() {
+                    if s.camera_ar.trim().is_empty() {
+                        "auto"
+                    } else {
+                        &s.camera_ar
+                    }
+                } else {
+                    &s.camera_size
+                };
+                push_sanitized_slug(&mut out, res_raw);
+                i += 5;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{fps}") {
+                out.push_str(&tmpl[last..i]);
+                if s.camera_fps > 0 {
+                    let _ = write!(out, "{}fps", s.camera_fps);
+                } else {
+                    out.push_str("auto");
+                }
+                i += 5;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&tmpl[last..]);
+    out
 }
 
 pub fn build_obs_arguments(s: &StudioSettings) -> String {
@@ -1101,13 +1162,16 @@ fn round_half_to_even(x: f64) -> f64 {
 }
 
 fn parse_pixel_pair(text: &str) -> Option<(i32, i32)> {
-    static RX_SZ: OnceLock<Option<Regex>> = OnceLock::new();
-    let rx = RX_SZ
-        .get_or_init(|| Regex::new(r"(?i)^(\d+)x(\d+)$").ok())
-        .as_ref()?;
-    let caps = rx.captures(text)?;
-    let w = caps.get(1)?.as_str().parse::<i32>().ok()?;
-    let h = caps.get(2)?.as_str().parse::<i32>().ok()?;
+    let (w_str, h_str) = text.split_once(['x', 'X'])?;
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w = w_str.parse::<i32>().ok()?;
+    let h = h_str.parse::<i32>().ok()?;
     if w > 0 && h > 0 {
         Some((w, h))
     } else {
@@ -1144,10 +1208,12 @@ fn invert_ar_string(ar_trim: &str, ar_ratio: f64) -> String {
 }
 
 pub fn parse_orientation_deg(orient: &str) -> i32 {
-    let mut raw = orient.trim().to_lowercase();
-    if let Some(stripped) = raw.strip_prefix("flip") {
-        raw = stripped.to_string();
-    }
+    let trimmed = orient.trim();
+    let raw = if starts_with_ascii_ci(trimmed.as_bytes(), b"flip") {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
     raw.parse::<i32>().map(|d| d % 360).unwrap_or(0)
 }
 
@@ -1161,12 +1227,22 @@ fn format_trimmed_float(v: f64) -> String {
     }
 }
 
-fn sanitize_slug(raw: &str, allow_x: bool) -> String {
-    let mut out = String::new();
+#[inline]
+fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
+fn push_sanitized_slug(out: &mut String, raw: &str) {
     let mut prev_us = false;
     for ch in raw.chars() {
-        let ok = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || (allow_x && ch == 'x');
-        if ok {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
             out.push(ch);
             prev_us = false;
         } else if !prev_us {
@@ -1174,11 +1250,21 @@ fn sanitize_slug(raw: &str, allow_x: bool) -> String {
             prev_us = true;
         }
     }
-    out
+}
+
+#[inline]
+fn needs_filename_sanitization(raw: &str) -> bool {
+    raw.trim().len() != raw.len()
+        || raw.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+        })
 }
 
 fn sanitize_filename(raw: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len());
     let mut prev_us = false;
     for ch in raw.chars() {
         if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
@@ -1194,15 +1280,90 @@ fn sanitize_filename(raw: &str) -> String {
     out.trim().to_string()
 }
 
+#[allow(dead_code)]
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
         return haystack.to_string();
     }
-    let pattern = regex::escape(needle);
-    match RegexBuilder::new(&pattern).case_insensitive(true).build() {
-        Ok(rx) => rx.replace_all(haystack, NoExpand(replacement)).into_owned(),
-        Err(_) => haystack.replace(needle, replacement),
+    if needle.is_ascii() {
+        let h_bytes = haystack.as_bytes();
+        let n_bytes = needle.as_bytes();
+        let n_len = n_bytes.len();
+        if h_bytes.len() < n_len {
+            return haystack.to_string();
+        }
+        let first = n_bytes[0];
+        let mut out = String::with_capacity(haystack.len());
+        let mut last = 0usize;
+        let mut i = 0usize;
+        while i + n_len <= h_bytes.len() {
+            if h_bytes[i].eq_ignore_ascii_case(&first)
+                && h_bytes[i..i + n_len].eq_ignore_ascii_case(n_bytes)
+            {
+                out.push_str(&haystack[last..i]);
+                out.push_str(replacement);
+                i += n_len;
+                last = i;
+            } else {
+                i += 1;
+            }
+        }
+        if last == 0 {
+            return haystack.to_string();
+        }
+        out.push_str(&haystack[last..]);
+        return out;
     }
+
+    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() {
+        return haystack.to_string();
+    }
+    let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last_byte = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let mut ci = idx;
+        let mut ni = 0usize;
+        let mut matched = true;
+        while ni < needle_lower.len() {
+            if ci >= chars.len() {
+                matched = false;
+                break;
+            }
+            for lc in chars[ci].1.to_lowercase() {
+                if ni >= needle_lower.len() || lc != needle_lower[ni] {
+                    matched = false;
+                    break;
+                }
+                ni += 1;
+            }
+            if !matched {
+                break;
+            }
+            ci += 1;
+        }
+        if matched && ni == needle_lower.len() {
+            let start_byte = chars[idx].0;
+            let end_byte = if ci < chars.len() {
+                chars[ci].0
+            } else {
+                haystack.len()
+            };
+            out.push_str(&haystack[last_byte..start_byte]);
+            out.push_str(replacement);
+            last_byte = end_byte;
+            idx = ci;
+        } else {
+            idx += 1;
+        }
+    }
+    if last_byte == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last_byte..]);
+    out
 }
 
 #[cfg(test)]
@@ -1754,5 +1915,56 @@ mod tests {
         h.hwdec = "dxva2".to_string();
         assert!(settings_require_restart(&h, Some(&def), true));
         assert!(!settings_require_restart(&h, Some(&def), false));
+    }
+
+    #[test]
+    fn resolve_record_path_handles_mixed_case_repeated_unknown_and_nested_tokens() {
+        let fixed_dt = Local.with_ymd_and_hms(2026, 12, 30, 8, 5, 9).unwrap();
+        let s = StudioSettings {
+            record_filename_template: "{DATE}_{TiMe}_{Preset}_{RES}_{Fps}_{DATE}_{unknown}_{{fps}}"
+                .to_string(),
+            preset_slug: "YouTube 4K!".to_string(),
+            camera_size: "1920x1080".to_string(),
+            camera_fps: 60,
+            record_format: "mkv".to_string(),
+            ..StudioSettings::default()
+        };
+        let path = resolve_record_path(&s, "/recs", fixed_dt);
+        assert!(
+            path.ends_with(
+                "2026-12-30_08-05-09_YouTube_4K__1920x1080_60fps_2026-12-30_{unknown}_{60fps}.mkv"
+            ),
+            "unexpected resolved path: {path}"
+        );
+
+        // Empty / whitespace template falls back to YT_{date}_{time}
+        let empty_tmpl = StudioSettings {
+            record_filename_template: "   ".to_string(),
+            record_format: "mp4".to_string(),
+            ..StudioSettings::default()
+        };
+        let fallback_path = resolve_record_path(&empty_tmpl, "/recs", fixed_dt);
+        assert!(
+            fallback_path.ends_with("YT_2026-12-30_08-05-09.mp4"),
+            "unexpected fallback path: {fallback_path}"
+        );
+
+        // Existing uppercase extension is not duplicated
+        let has_ext = StudioSettings {
+            record_filename_template: "clip_{DATE}.MKV".to_string(),
+            record_format: "mkv".to_string(),
+            ..StudioSettings::default()
+        };
+        let ext_path = resolve_record_path(&has_ext, "/recs", fixed_dt);
+        assert!(ext_path.ends_with("clip_2026-12-30.MKV"));
+        assert!(!ext_path.ends_with(".MKV.mkv"));
+
+        // replace_case_insensitive edge cases
+        assert_eq!(replace_case_insensitive("", "{date}", "x"), "");
+        assert_eq!(replace_case_insensitive("abc", "", "x"), "abc");
+        assert_eq!(
+            replace_case_insensitive("{FPS}-{fps}-{Fps}-{foo}", "{fps}", "60fps"),
+            "60fps-60fps-60fps-{foo}"
+        );
     }
 }
