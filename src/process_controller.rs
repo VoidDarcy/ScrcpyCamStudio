@@ -78,9 +78,162 @@ pub async fn run_tool_async(exe_path: &str, args: &[&str], timeout_ms: u64) -> T
     }
 }
 
+const ADB_SERVER_PORT: u16 = 5037;
+const ADB_MAX_FRAME_BYTES: usize = 256 * 1024;
+
+fn encode_adb_smart_request(cmd: &str) -> Result<Vec<u8>, String> {
+    if cmd.len() > 0xFFFF {
+        return Err("ADB smart-socket request exceeds 64 KiB limit".to_string());
+    }
+    let mut buf = Vec::with_capacity(4 + cmd.len());
+    use std::fmt::Write as _;
+    let mut hdr = String::with_capacity(4);
+    let _ = write!(hdr, "{:04x}", cmd.len());
+    buf.extend_from_slice(hdr.as_bytes());
+    buf.extend_from_slice(cmd.as_bytes());
+    Ok(buf)
+}
+
+async fn adb_read_length_prefixed(
+    stream: &mut TcpStream,
+    max_len: usize,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(timeout, stream.read_exact(&mut len_buf))
+        .await
+        .map_err(|_| "Timed out reading ADB response length".to_string())?
+        .map_err(|e| format!("Failed reading ADB response length: {e}"))?;
+    let Some(len) = parse_track_devices_frame_len(&len_buf) else {
+        return Err("Malformed ADB frame length header".to_string());
+    };
+    if len > max_len {
+        return Err("ADB response exceeded safety cap".to_string());
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        tokio::time::timeout(timeout, stream.read_exact(&mut payload))
+            .await
+            .map_err(|_| "Timed out reading ADB response payload".to_string())?
+            .map_err(|e| format!("Failed reading ADB response payload: {e}"))?;
+    }
+    Ok(String::from_utf8_lossy(&payload).into_owned())
+}
+
+async fn adb_send_and_expect_okay(
+    stream: &mut TcpStream,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let req = encode_adb_smart_request(cmd)?;
+    tokio::time::timeout(timeout, stream.write_all(&req))
+        .await
+        .map_err(|_| format!("Timed out sending ADB command: {cmd}"))?
+        .map_err(|e| format!("Failed sending ADB command {cmd}: {e}"))?;
+    let mut status = [0u8; 4];
+    tokio::time::timeout(timeout, stream.read_exact(&mut status))
+        .await
+        .map_err(|_| format!("Timed out awaiting ADB status for {cmd}"))?
+        .map_err(|e| format!("Failed reading ADB status for {cmd}: {e}"))?;
+    if &status == b"OKAY" {
+        return Ok(());
+    }
+    if &status == b"FAIL" {
+        let msg = adb_read_length_prefixed(stream, 4096, timeout)
+            .await
+            .unwrap_or_else(|_| "ADB server returned FAIL".to_string());
+        return Err(msg);
+    }
+    Err(format!(
+        "Unexpected ADB status for {cmd}: {}",
+        String::from_utf8_lossy(&status)
+    ))
+}
+
+/// Queries `host:devices-l` directly over an ADB smart-socket TCP address (e.g. `127.0.0.1:5037`)
+/// with `TCP_NODELAY`, avoiding spawning `adb.exe`.
+pub async fn adb_smart_query_devices_at(
+    addr: std::net::SocketAddr,
+) -> Result<Vec<DeviceInfo>, String> {
+    let timeout = Duration::from_millis(1500);
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Timed out connecting to ADB server".to_string())?
+        .map_err(|e| format!("Could not connect to ADB server: {e}"))?;
+    let _ = stream.set_nodelay(true);
+    adb_send_and_expect_okay(&mut stream, "host:devices-l", timeout).await?;
+    let payload = adb_read_length_prefixed(&mut stream, ADB_MAX_FRAME_BYTES, timeout).await?;
+    Ok(parsers::parse_adb_devices(&payload))
+}
+
+pub async fn adb_smart_query_devices() -> Result<Vec<DeviceInfo>, String> {
+    adb_smart_query_devices_at(std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        ADB_SERVER_PORT,
+    )))
+    .await
+}
+
+/// Executes a `shell:<shell_cmd>` query directly against an ADB smart-socket TCP server
+/// (`host:transport:<serial>` or `host:transport-any`) with `TCP_NODELAY`.
+pub async fn adb_smart_shell_query_at(
+    addr: std::net::SocketAddr,
+    serial: &str,
+    shell_cmd: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    let timeout = Duration::from_millis(timeout_ms.max(200));
+    let connect_timeout = timeout.min(Duration::from_millis(1500));
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Timed out connecting to ADB server".to_string())?
+        .map_err(|e| format!("Could not connect to ADB server: {e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let trimmed = serial.trim();
+    let transport_cmd = if trimmed.is_empty() {
+        "host:transport-any".to_string()
+    } else {
+        format!("host:transport:{trimmed}")
+    };
+    adb_send_and_expect_okay(&mut stream, &transport_cmd, timeout).await?;
+
+    let shell_req = format!("shell:{shell_cmd}");
+    adb_send_and_expect_okay(&mut stream, &shell_req, timeout).await?;
+
+    let mut out = Vec::new();
+    tokio::time::timeout(
+        timeout,
+        stream
+            .take(ADB_MAX_FRAME_BYTES as u64)
+            .read_to_end(&mut out),
+    )
+    .await
+    .map_err(|_| format!("Timed out reading ADB shell output for {shell_cmd}"))?
+    .map_err(|e| format!("Failed reading ADB shell output for {shell_cmd}: {e}"))?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub async fn adb_smart_shell_query(
+    serial: &str,
+    shell_cmd: &str,
+    timeout_ms: u64,
+) -> Result<String, String> {
+    adb_smart_shell_query_at(
+        std::net::SocketAddr::from(([127, 0, 0, 1], ADB_SERVER_PORT)),
+        serial,
+        shell_cmd,
+        timeout_ms,
+    )
+    .await
+}
+
 pub async fn scan_adb_devices(adb_path: &str) -> Result<Vec<DeviceInfo>, String> {
     if adb_path.trim().is_empty() || !Path::new(adb_path).is_file() {
         return Err("ADB binary not found".to_string());
+    }
+    if let Ok(devs) = adb_smart_query_devices().await {
+        return Ok(devs);
     }
     let out = run_tool_async(adb_path, &["devices", "-l"], 5000).await;
     if out.exit_code == -1 || out.exit_code == -2 {
@@ -125,6 +278,9 @@ pub fn parse_dumpsys_battery(output: &str) -> PhoneHealth {
 pub async fn query_phone_health(adb_path: &str, serial: &str) -> PhoneHealth {
     if adb_path.trim().is_empty() || !Path::new(adb_path).is_file() {
         return PhoneHealth::default();
+    }
+    if let Ok(output) = adb_smart_shell_query(serial.trim(), "dumpsys battery", 3000).await {
+        return parse_dumpsys_battery(&output);
     }
     let out = if !serial.trim().is_empty() {
         run_tool_async(
@@ -303,6 +459,15 @@ pub async fn probe_cameras_quick(
 ) -> Vec<CameraInfo> {
     if bins.scrcpy_path.trim().is_empty() || !Path::new(&bins.scrcpy_path).is_file() {
         return Vec::new();
+    }
+
+    let serial = settings.serial.trim();
+    if !serial.is_empty() {
+        let cache_key = format!("{serial}::{}", bins.scrcpy_version.trim());
+        let cache = PROBE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if let Some(hit) = cache.lock().await.get(&cache_key) {
+            return hit.cameras.clone();
+        }
     }
 
     let dev_flags = build_device_flag_args(settings);
@@ -947,8 +1112,8 @@ impl ScrcpyManager {
                         return;
                     }
 
-                    for _ in 0..60 {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    for _ in 0..300 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         if !mgr.is_running().await {
                             return;
                         }
@@ -959,27 +1124,47 @@ impl ScrcpyManager {
                         .ok()
                         .flatten();
                         if let Some(w) = win {
-                            tokio::time::sleep(Duration::from_millis(800)).await;
-                            if !mgr.is_running().await {
-                                return;
-                            }
-                            let refreshed = tokio::task::spawn_blocking(move || {
-                                platform::find_camera_window_for_pid(pid)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                            .unwrap_or(w);
-
                             let cam_size = s_clone.camera_size.clone();
                             let cap_ori = s_clone.capture_orientation.clone();
+                            let mut refreshed = w;
+                            let mut geom = DockedGeometry::default();
+                            let mut prev_aspect: Option<f64> = None;
+
+                            // Poll every 50ms (max 800ms) instead of sleeping 800ms unconditionally
+                            for attempt in 0..16 {
+                                if !mgr.is_running().await {
+                                    return;
+                                }
+                                let next_win = tokio::task::spawn_blocking(move || {
+                                    platform::find_camera_window_for_pid(pid)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                if let Some(nw) = next_win {
+                                    refreshed = nw;
+                                }
+                                let hwnd = refreshed.handle;
+                                let cs = cam_size.clone();
+                                let co = cap_ori.clone();
+                                geom = tokio::task::spawn_blocking(move || {
+                                    platform::ensure_obs_capturable_style(hwnd);
+                                    platform::capture_native_geometry(hwnd, &cs, &co)
+                                })
+                                .await
+                                .unwrap_or_default();
+
+                                let settled = refreshed.class_name.eq_ignore_ascii_case("SDL_app")
+                                    && prev_aspect.is_some_and(|pa| {
+                                        (pa - geom.native_client_aspect).abs() < 0.001
+                                    });
+                                if settled || attempt == 15 {
+                                    break;
+                                }
+                                prev_aspect = Some(geom.native_client_aspect);
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                             let hwnd = refreshed.handle;
-                            let geom = tokio::task::spawn_blocking(move || {
-                                platform::ensure_obs_capturable_style(hwnd);
-                                platform::capture_native_geometry(hwnd, &cam_size, &cap_ori)
-                            })
-                            .await
-                            .unwrap_or_default();
 
                             if ready_flag.swap(true, Ordering::SeqCst) {
                                 return;
@@ -1519,5 +1704,68 @@ mod tests {
             is_video: true,
         }];
         assert_eq!(pick_software_fallback_encoder(&hw_only), None);
+    }
+
+    #[tokio::test]
+    async fn adb_smart_socket_queries_devices_and_battery_over_tcp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock adb");
+        let addr = listener.local_addr().expect("mock adb addr");
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut len_buf = [0u8; 4];
+                sock.read_exact(&mut len_buf).await.expect("read cmd len");
+                let cmd_len = parse_track_devices_frame_len(&len_buf).expect("valid hex len");
+                let mut cmd = vec![0u8; cmd_len];
+                sock.read_exact(&mut cmd).await.expect("read cmd");
+                if cmd == b"host:devices-l" {
+                    let body = b"ABCDEF012345\tdevice product:oriole model:Pixel_6 device:oriole transport_id:1\n";
+                    let resp = format!("OKAY{:04x}{}", body.len(), String::from_utf8_lossy(body));
+                    sock.write_all(resp.as_bytes())
+                        .await
+                        .expect("write devices");
+                } else if cmd == b"host:transport:ABCDEF012345" {
+                    sock.write_all(b"OKAY").await.expect("write transport okay");
+                    sock.read_exact(&mut len_buf).await.expect("read shell len");
+                    let sh_len =
+                        parse_track_devices_frame_len(&len_buf).expect("valid shell hex len");
+                    let mut sh_cmd = vec![0u8; sh_len];
+                    sock.read_exact(&mut sh_cmd).await.expect("read shell cmd");
+                    assert_eq!(sh_cmd, b"shell:dumpsys battery");
+                    sock.write_all(b"OKAY").await.expect("write shell okay");
+                    sock.write_all(
+                        b"Current Battery Service state:\n  USB powered: true\n  level: 91\n  temperature: 312\n",
+                    )
+                    .await
+                    .expect("write battery body");
+                } else {
+                    panic!(
+                        "Unexpected mock ADB command: {}",
+                        String::from_utf8_lossy(&cmd)
+                    );
+                }
+            }
+        });
+
+        let devs = adb_smart_query_devices_at(addr)
+            .await
+            .expect("query devices");
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].serial, "ABCDEF012345");
+        assert_eq!(devs[0].state, "device");
+        assert_eq!(devs[0].model, "Pixel 6");
+
+        let battery_raw = adb_smart_shell_query_at(addr, "ABCDEF012345", "dumpsys battery", 2000)
+            .await
+            .expect("query battery");
+        let health = parse_dumpsys_battery(&battery_raw);
+        assert_eq!(health.battery_pct, Some(91));
+        assert_eq!(health.temp_c, Some(31.2));
+        assert!(health.plugged);
+
+        server.await.expect("mock server task");
     }
 }

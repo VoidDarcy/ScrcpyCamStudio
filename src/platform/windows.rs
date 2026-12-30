@@ -1158,6 +1158,7 @@ struct WgcWindowCapture {
     last_rgba: Vec<u8>,
     last_w: u32,
     last_h: u32,
+    x_lut: Vec<usize>,
 }
 
 impl WgcWindowCapture {
@@ -1252,6 +1253,7 @@ impl WgcWindowCapture {
             last_rgba: Vec::new(),
             last_w: 0,
             last_h: 0,
+            x_lut: Vec::new(),
         })
     }
 
@@ -1414,6 +1416,118 @@ impl WgcWindowCapture {
         } else {
             None
         }
+    }
+
+    fn grab_rgba_mirror_packet(&mut self, max_edge: u32) -> Option<Vec<u8>> {
+        use windows::core::Interface;
+        use windows::Graphics::DirectX::DirectXPixelFormat;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, ID3D11Texture2D, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+        let mut latest_frame = None;
+        while let Ok(f) = self.frame_pool.TryGetNextFrame() {
+            if let Some(prev) = latest_frame.replace(f) {
+                let _ = prev.Close();
+            }
+        }
+
+        // Return None immediately when no fresh frame arrived (do not re-encode/re-send stale frames).
+        let frame = latest_frame?;
+        let pkt = (|| -> Option<Vec<u8>> {
+            let content_sz = frame.ContentSize().ok()?;
+            if content_sz.Width < 64 || content_sz.Height < 64 {
+                return None;
+            }
+            if content_sz.Width != self.pool_w || content_sz.Height != self.pool_h {
+                if let Ok(dxgi_dev) = self
+                    .device
+                    .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                {
+                    if let Ok(insp) = unsafe {
+                        windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev)
+                    } {
+                        if let Ok(wdev) =
+                            insp.cast::<windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>()
+                        {
+                            let _ = self.frame_pool.Recreate(
+                                &wdev,
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                2,
+                                content_sz,
+                            );
+                            self.pool_w = content_sz.Width;
+                            self.pool_h = content_sz.Height;
+                        }
+                    }
+                }
+            }
+            let surface = frame.Surface().ok()?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+            let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+            let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+            unsafe { src_tex.GetDesc(&mut desc) };
+            if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < 64 || desc.Height < 64 {
+                return None;
+            }
+            let src_w = desc
+                .Width
+                .min(u32::try_from(content_sz.Width).unwrap_or(desc.Width));
+            let src_h = desc
+                .Height
+                .min(u32::try_from(content_sz.Height).unwrap_or(desc.Height));
+            let staging = self.ensure_staging(desc.Width, desc.Height)?;
+            let dst_res: ID3D11Resource = staging.cast().ok()?;
+            let src_res: ID3D11Resource = src_tex.cast().ok()?;
+            unsafe { self.context.CopyResource(&dst_res, &src_res) };
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if unsafe {
+                self.context
+                    .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            }
+            .is_err()
+            {
+                return None;
+            }
+            let pitch = mapped.RowPitch as usize;
+            let base_ptr = mapped.pData.cast::<u8>();
+            let row_bytes = (src_w as usize).checked_mul(4);
+            let mut out_pkt = Vec::new();
+            let encoded = if let Some(rb) = row_bytes {
+                if !base_ptr.is_null() && pitch >= rb {
+                    let src_len = (src_h as usize)
+                        .checked_sub(1)
+                        .and_then(|r| r.checked_mul(pitch))
+                        .and_then(|off| off.checked_add(rb));
+                    if let Some(len) = src_len {
+                        let src_bgra = unsafe { std::slice::from_raw_parts(base_ptr, len) };
+                        crate::window_mirror::scale_bgra_to_rgba_packet(
+                            src_bgra,
+                            pitch,
+                            src_w,
+                            src_h,
+                            max_edge.max(160),
+                            &mut self.x_lut,
+                            &mut out_pkt,
+                        )
+                        .is_some()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            unsafe { self.context.Unmap(&dst_res, 0) };
+            encoded.then_some(out_pkt)
+        })();
+        let _ = frame.Close();
+        pkt
     }
 }
 
@@ -1653,6 +1767,75 @@ impl GdiWindowCapture {
         }
         Some((dst_w, dst_h, self.out_rgba[..byte_len].to_vec()))
     }
+
+    fn grab_rgba_mirror_packet(&mut self, hwnd: HWND, max_edge: u32) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Gdi::{SetStretchBltMode, StretchBlt, HALFTONE};
+
+        let mut cr = RECT::default();
+        if unsafe { GetClientRect(hwnd, &raw mut cr) }.is_err() {
+            return None;
+        }
+        let width = cr.right - cr.left;
+        let height = cr.bottom - cr.top;
+        if width < 64 || height < 64 || width > 8192 || height > 8192 {
+            return None;
+        }
+        let w_u32 = u32::try_from(width).ok()?;
+        let h_u32 = u32::try_from(height).ok()?;
+        let cap_max = max_edge.max(160);
+        let (dst_w, dst_h) = crate::window_mirror::compute_mirror_dimensions(w_u32, h_u32, cap_max);
+        let dw_i32 = i32::try_from(dst_w).ok()?;
+        let dh_i32 = i32::try_from(dst_h).ok()?;
+
+        if !self.ensure_surfaces(width, height, dw_i32, dh_i32) {
+            return None;
+        }
+
+        let printed = unsafe { PrintWindow(hwnd, self.mem_dc, PRINT_WINDOW_FLAGS(3)) }.as_bool();
+        if !printed {
+            return None;
+        }
+
+        unsafe {
+            let _ = SetStretchBltMode(self.dst_dc, HALFTONE);
+            if !StretchBlt(
+                self.dst_dc,
+                0,
+                0,
+                dw_i32,
+                dh_i32,
+                self.mem_dc,
+                0,
+                0,
+                width,
+                height,
+                SRCCOPY,
+            )
+            .as_bool()
+            {
+                return None;
+            }
+        }
+
+        let row_bytes = (dst_w as usize).checked_mul(4)?;
+        let byte_len = row_bytes.checked_mul(dst_h as usize)?;
+        if self.dst_bits.is_null() {
+            return None;
+        }
+        let src_slice = unsafe { std::slice::from_raw_parts(self.dst_bits, byte_len) };
+        let mut x_lut = Vec::new();
+        let mut out_pkt = Vec::new();
+        crate::window_mirror::scale_bgra_to_rgba_packet(
+            src_slice,
+            row_bytes,
+            dst_w,
+            dst_h,
+            cap_max,
+            &mut x_lut,
+            &mut out_pkt,
+        )?;
+        Some(out_pkt)
+    }
 }
 
 impl Drop for GdiWindowCapture {
@@ -1737,6 +1920,55 @@ impl WindowFrameGrabber {
         }
 
         Some(frame)
+    }
+
+    pub fn grab_rgba_mirror_packet(&mut self, cam_hwnd: isize, max_edge: u32) -> Option<Vec<u8>> {
+        if cam_hwnd == 0 || !is_window_valid(cam_hwnd) {
+            return None;
+        }
+        let hwnd = HWND(cam_hwnd as *mut _);
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            return None;
+        }
+
+        if self.wgc.as_ref().is_some_and(|w| w.hwnd != cam_hwnd) {
+            self.wgc = None;
+            self.has_seen_signal = false;
+            self.startup_blank_count = 0;
+        }
+        if self.wgc.is_none() && self.wgc_failed_hwnd != cam_hwnd {
+            match WgcWindowCapture::try_create(cam_hwnd) {
+                Some(w) => self.wgc = Some(w),
+                None => self.wgc_failed_hwnd = cam_hwnd,
+            }
+        }
+
+        // When WGC is active, return None immediately when no new frame arrived instead of
+        // re-encoding stale frames or invoking a redundant GDI PrintWindow capture.
+        let pkt = if let Some(ref mut wgc) = self.wgc {
+            wgc.grab_rgba_mirror_packet(max_edge)
+        } else {
+            self.gdi.grab_rgba_mirror_packet(hwnd, max_edge)
+        }?;
+
+        if !self.has_seen_signal {
+            let has_lit = pkt
+                .get(6..)
+                .unwrap_or(&[])
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .step_by(37)
+                .any(|px| px[0] > 2 || px[1] > 2 || px[2] > 2);
+            if has_lit {
+                self.has_seen_signal = true;
+            } else if self.startup_blank_count < 15 {
+                self.startup_blank_count = self.startup_blank_count.saturating_add(1);
+                return None;
+            }
+        }
+
+        Some(pkt)
     }
 }
 

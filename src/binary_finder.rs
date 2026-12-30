@@ -11,9 +11,21 @@ use tokio::process::Command;
 
 static FFMPEG_MISSING_CACHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static OBS_MISSING_CACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+type ScrcpyVersionCacheKey = (String, u128, u64);
+type ScrcpyVersionCacheMap = std::collections::HashMap<ScrcpyVersionCacheKey, (String, i32, i32)>;
+static SCRCPY_VERSION_CACHE: OnceLock<std::sync::Mutex<ScrcpyVersionCacheMap>> = OnceLock::new();
 
 pub fn clear_tool_cache() {
     FFMPEG_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    OBS_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(cache) = SCRCPY_VERSION_CACHE.get() {
+        if let Ok(mut g) = cache.lock() {
+            g.clear();
+        }
+    }
 }
 
 pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
@@ -42,6 +54,8 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
         };
         let skip_ffmpeg_scan = pref_ffmpeg.trim().is_empty()
             && FFMPEG_MISSING_CACHED.load(std::sync::atomic::Ordering::Relaxed);
+        let skip_obs_scan = pref_obs.trim().is_empty()
+            && OBS_MISSING_CACHED.load(std::sync::atomic::Ordering::Relaxed);
 
         let (scrcpy_path, adb_path, ffmpeg_raw, obs_path) = std::thread::scope(|s| {
             let h_scrcpy_adb = s.spawn(|| {
@@ -62,7 +76,13 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
                     find_tool(exe_ffmpeg, &pref_ffmpeg, None, &["ffmpeg", "yt-dlp"])
                 }
             });
-            let h_obs = s.spawn(|| find_obs(&pref_obs));
+            let h_obs = s.spawn(|| {
+                if skip_obs_scan {
+                    String::new()
+                } else {
+                    find_obs(&pref_obs)
+                }
+            });
 
             let (scrcpy, scrcpy_dir, adb) = h_scrcpy_adb.join().unwrap_or_default();
             let mut ffmpeg = h_ffmpeg.join().unwrap_or_default();
@@ -80,6 +100,11 @@ pub async fn detect_all(config: &AppConfig) -> ResolvedBinaries {
                 FFMPEG_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let obs = h_obs.join().unwrap_or_default();
+            if obs.is_empty() {
+                OBS_MISSING_CACHED.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                OBS_MISSING_CACHED.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
             (scrcpy, adb, ffmpeg, obs)
         });
 
@@ -321,6 +346,25 @@ pub fn search_directory(
 async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32, i32) {
     static RX_VER: OnceLock<Option<Regex>> = OnceLock::new();
 
+    let cache_key = std::fs::metadata(scrcpy_path).ok().map(|meta| {
+        let size = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        (scrcpy_path.to_string(), mtime_nanos, size)
+    });
+    if let Some(ref key) = cache_key {
+        let cache = SCRCPY_VERSION_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(key) {
+                return hit.clone();
+            }
+        }
+    }
+
     let mut cmd = Command::new(scrcpy_path);
     cmd.arg("--version").kill_on_drop(true);
     platform::configure_no_window(&mut cmd);
@@ -348,7 +392,15 @@ async fn parse_scrcpy_version(scrcpy_path: &str) -> (String, i32, i32) {
             .unwrap_or_default();
         let major = maj_str.parse::<i32>().unwrap_or(0);
         let minor = min_str.parse::<i32>().unwrap_or(0);
-        return (format!("{maj_str}.{min_str}{patch_str}"), major, minor);
+        let parsed = (format!("{maj_str}.{min_str}{patch_str}"), major, minor);
+        if let Some(key) = cache_key {
+            let cache = SCRCPY_VERSION_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(key, parsed.clone());
+            }
+        }
+        return parsed;
     }
 
     (String::new(), 0, 0)

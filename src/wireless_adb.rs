@@ -316,6 +316,18 @@ pub fn step_down_bitrate_mbps(current_mbps: i32) -> Option<i32> {
     }
 }
 
+fn shutdown_mdns_daemon(daemon: mdns_sd::ServiceDaemon) {
+    for _ in 0..3 {
+        match daemon.shutdown() {
+            Ok(_) => return,
+            Err(mdns_sd::Error::Again) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 pub struct MdnsBrowserHandle {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     daemon: Option<mdns_sd::ServiceDaemon>,
@@ -325,7 +337,7 @@ impl MdnsBrowserHandle {
     pub fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(d) = self.daemon.take() {
-            let _ = d.shutdown();
+            shutdown_mdns_daemon(d);
         }
     }
 }
@@ -344,12 +356,20 @@ where
 {
     let daemon =
         mdns_sd::ServiceDaemon::new().map_err(|e| format!("Failed to start mDNS browser: {e}"))?;
-    let pair_rx = daemon
-        .browse("_adb-tls-pairing._tcp.local.")
-        .map_err(|e| format!("mDNS pairing browse failed: {e}"))?;
-    let conn_rx = daemon
-        .browse("_adb-tls-connect._tcp.local.")
-        .map_err(|e| format!("mDNS connect browse failed: {e}"))?;
+    let pair_rx = match daemon.browse("_adb-tls-pairing._tcp.local.") {
+        Ok(rx) => rx,
+        Err(e) => {
+            shutdown_mdns_daemon(daemon);
+            return Err(format!("mDNS pairing browse failed: {e}"));
+        }
+    };
+    let conn_rx = match daemon.browse("_adb-tls-connect._tcp.local.") {
+        Ok(rx) => rx,
+        Err(e) => {
+            shutdown_mdns_daemon(daemon);
+            return Err(format!("mDNS connect browse failed: {e}"));
+        }
+    };
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cb = std::sync::Arc::new(on_candidate);
 
@@ -357,7 +377,7 @@ where
         let stop_flag = std::sync::Arc::clone(&stop);
         let cb_ref = std::sync::Arc::clone(&cb);
         let kind_str = kind.to_string();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name(format!("scs-mdns-{kind}"))
             .spawn(move || {
                 while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -386,7 +406,11 @@ where
                     }
                 }
             })
-            .map_err(|e| format!("Failed spawning mDNS thread: {e}"))?;
+        {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            shutdown_mdns_daemon(daemon);
+            return Err(format!("Failed spawning mDNS thread: {e}"));
+        }
     }
 
     Ok(MdnsBrowserHandle {
