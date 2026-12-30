@@ -1,9 +1,10 @@
-use crate::models::{CameraInfo, CameraSizeEntry, SizingMode, StudioSettings, TorchMode};
-use chrono::{DateTime, Local};
-use regex::Regex;
+use crate::models::{
+    CameraInfo, CameraMode, CameraSizeEntry, SizingMode, StudioSettings, TorchMode,
+};
+use chrono::{DateTime, Datelike as _, Local, Timelike as _};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BuiltCommand {
@@ -30,6 +31,33 @@ pub fn build_scrcpy_command(
     now_override: Option<DateTime<Local>>,
     probed_cameras: Option<&[CameraInfo]>,
 ) -> BuiltCommand {
+    let inferred_minor = if scrcpy_major >= 4 { 1 } else { 0 };
+    build_scrcpy_command_with_version(
+        s,
+        scrcpy_path,
+        record_dir,
+        scrcpy_major,
+        inferred_minor,
+        now_override,
+        probed_cameras,
+    )
+}
+
+pub fn build_scrcpy_command_with_version(
+    s: &StudioSettings,
+    scrcpy_path: &str,
+    record_dir: &str,
+    scrcpy_major: i32,
+    scrcpy_minor: i32,
+    now_override: Option<DateTime<Local>>,
+    probed_cameras: Option<&[CameraInfo]>,
+) -> BuiltCommand {
+    // Conservatively treat unknown version (0.0) as scrcpy 3.0 so v4/v5 flags do not crash older installs.
+    let eff_ver = if scrcpy_major <= 0 {
+        (3, 0)
+    } else {
+        (scrcpy_major, scrcpy_minor.max(0))
+    };
     let mut result = BuiltCommand::default();
     let args = &mut result.args;
 
@@ -174,14 +202,7 @@ pub fn build_scrcpy_command(
                     } else {
                         ar_ratio
                     };
-                    let mut pool: Vec<&CameraSizeEntry> = candidates
-                        .iter()
-                        .copied()
-                        .filter(|c| c.width.max(c.height) <= 1920)
-                        .collect();
-                    if pool.is_empty() {
-                        pool = candidates.clone();
-                    }
+                    let pool: Vec<&CameraSizeEntry> = candidates.clone();
 
                     let native_match = pool
                         .iter()
@@ -340,12 +361,34 @@ pub fn build_scrcpy_command(
             result
                 .warnings
                 .push("Camera torch only works with the rear camera.".to_string());
-        } else if scrcpy_major > 0 && scrcpy_major < 4 {
+        } else if eff_ver < (4, 0) {
             result
                 .warnings
                 .push("Camera torch (--camera-torch) requires scrcpy 4.0+.".to_string());
         } else {
             args.push("--camera-torch".to_string());
+        }
+    }
+
+    if (s.camera_zoom - 1.0).abs() > 0.01 && s.camera_zoom.is_finite() {
+        let z = s.camera_zoom.clamp(1.0, 10.0);
+        if eff_ver < (4, 0) {
+            result
+                .warnings
+                .push("Camera zoom (--camera-zoom) requires scrcpy 4.0+.".to_string());
+        } else {
+            args.push(format!("--camera-zoom={z:.2}"));
+        }
+    }
+
+    let hwdec = s.hwdec.trim();
+    if !hwdec.is_empty() && !hwdec.eq_ignore_ascii_case("auto") {
+        if eff_ver < (5, 0) {
+            result
+                .warnings
+                .push("Hardware decoder (--hwdec) requires scrcpy 5.0+.".to_string());
+        } else {
+            args.push(format!("--hwdec={hwdec}"));
         }
     }
 
@@ -365,7 +408,7 @@ pub fn build_scrcpy_command(
         s.display_orientation.trim()
     };
     if disp_ori != "0" {
-        if scrcpy_major > 0 && scrcpy_major < 3 {
+        if eff_ver < (3, 0) {
             args.push(format!("--display-orientation={disp_ori}"));
         } else {
             args.push(format!("--orientation={disp_ori}"));
@@ -384,10 +427,15 @@ pub fn build_scrcpy_command(
 
     // 5. Video Encoding
     if !s.video_codec.trim().is_empty() {
-        args.push(format!(
-            "--video-codec={}",
-            s.video_codec.trim().to_lowercase()
-        ));
+        let vc = s.video_codec.trim().to_lowercase();
+        if matches!(vc.as_str(), "vp8" | "vp9") && eff_ver < (4, 1) {
+            result.warnings.push(format!(
+                "Codec '{vc}' requires scrcpy 4.1+ — falling back to h264."
+            ));
+            args.push("--video-codec=h264".to_string());
+        } else {
+            args.push(format!("--video-codec={vc}"));
+        }
     }
     if !s.video_encoder.trim().is_empty() {
         args.push(format!("--video-encoder={}", s.video_encoder.trim()));
@@ -402,7 +450,14 @@ pub fn build_scrcpy_command(
         args.push(format!("--video-buffer={}", s.video_buffer_ms));
     }
     if s.ignore_encoder_constraints {
-        args.push("--ignore-video-encoder-constraints".to_string());
+        if eff_ver >= (4, 1) {
+            args.push("--ignore-video-encoder-constraints".to_string());
+        } else {
+            result.warnings.push(
+                "--ignore-video-encoder-constraints requires scrcpy 4.1+ and was skipped."
+                    .to_string(),
+            );
+        }
     }
     if s.print_fps {
         args.push("--print-fps".to_string());
@@ -514,18 +569,31 @@ pub fn build_scrcpy_command(
         if let Ok(wy) = s.window_y.trim().parse::<i32>() {
             args.push(format!("--window-y={wy}"));
         }
-        if !s.render_driver.trim().is_empty() {
-            args.push(format!("--render-driver={}", s.render_driver.trim()));
+        let rd = s.render_driver.trim();
+        if !rd.is_empty() && !rd.eq_ignore_ascii_case("auto") {
+            args.push(format!("--render-driver={rd}"));
         }
         let hex = s.background_color.trim().trim_start_matches('#');
         if !hex.is_empty() {
-            args.push(format!("--background-color={hex}"));
+            if eff_ver >= (4, 0) {
+                args.push(format!("--background-color={hex}"));
+            } else {
+                result
+                    .warnings
+                    .push("--background-color requires scrcpy 4.0+ and was skipped.".to_string());
+            }
         }
         if s.disable_screensaver {
             args.push("--disable-screensaver".to_string());
         }
         if s.keep_active {
-            args.push("--keep-active".to_string());
+            if eff_ver >= (4, 0) {
+                args.push("--keep-active".to_string());
+            } else {
+                result
+                    .warnings
+                    .push("--keep-active requires scrcpy 4.0+ and was skipped.".to_string());
+            }
         }
     }
 
@@ -654,46 +722,100 @@ pub fn build_safe_fallback_settings(
     safe
 }
 
+fn normalized_capture_orientation_for_photo(val: &str) -> &str {
+    let t = val.trim();
+    t.strip_prefix("flip").unwrap_or(t)
+}
+
+pub fn settings_require_restart(
+    s: &StudioSettings,
+    applied: Option<&StudioSettings>,
+    is_running: bool,
+) -> bool {
+    let Some(applied) = applied else {
+        return false;
+    };
+    if !is_running {
+        return false;
+    }
+    let ori_changed = if s.camera_mode == CameraMode::Photo {
+        normalized_capture_orientation_for_photo(&s.capture_orientation)
+            != normalized_capture_orientation_for_photo(&applied.capture_orientation)
+    } else {
+        s.capture_orientation != applied.capture_orientation
+    };
+    s.camera_facing != applied.camera_facing
+        || s.camera_select_mode != applied.camera_select_mode
+        || s.camera_id != applied.camera_id
+        || s.camera_sizing_mode != applied.camera_sizing_mode
+        || s.camera_size != applied.camera_size
+        || s.camera_ar != applied.camera_ar
+        || s.camera_fps != applied.camera_fps
+        || s.camera_high_speed != applied.camera_high_speed
+        || s.camera_torch_mode != applied.camera_torch_mode
+        || (s.camera_zoom - applied.camera_zoom).abs() > 0.01
+        || s.hwdec != applied.hwdec
+        || ori_changed
+        || s.capture_orientation_lock != applied.capture_orientation_lock
+        || s.display_orientation != applied.display_orientation
+        || (s.angle - applied.angle).abs() > 0.01
+        || s.crop_enabled != applied.crop_enabled
+        || s.crop != applied.crop
+        || s.video_codec != applied.video_codec
+        || s.video_encoder != applied.video_encoder
+        || s.video_codec_options != applied.video_codec_options
+        || s.video_bitrate_mbps != applied.video_bitrate_mbps
+        || s.gop_seconds != applied.gop_seconds
+        || s.max_fps != applied.max_fps
+        || s.video_buffer_ms != applied.video_buffer_ms
+        || s.h264_high_profile != applied.h264_high_profile
+        || s.ignore_encoder_constraints != applied.ignore_encoder_constraints
+        || s.print_fps != applied.print_fps
+        || s.audio_enabled != applied.audio_enabled
+        || s.audio_source != applied.audio_source
+        || s.audio_codec != applied.audio_codec
+        || s.audio_encoder != applied.audio_encoder
+        || s.audio_bitrate_kbps != applied.audio_bitrate_kbps
+        || s.window_title != applied.window_title
+        || s.window_borderless != applied.window_borderless
+        || s.always_on_top != applied.always_on_top
+        || s.fullscreen != applied.fullscreen
+        || s.window_width != applied.window_width
+        || s.window_height != applied.window_height
+        || s.render_driver != applied.render_driver
+        || s.background_color != applied.background_color
+        || s.disable_screensaver != applied.disable_screensaver
+        || s.keep_active != applied.keep_active
+        || s.no_playback != applied.no_playback
+        || s.serial != applied.serial
+        || s.connection_mode != applied.connection_mode
+        || s.record_enabled != applied.record_enabled
+        || s.record_format != applied.record_format
+        || s.extra_args != applied.extra_args
+}
+
 pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<Local>) -> String {
-    let date_str = now.format("%Y-%m-%d").to_string();
-    let time_str = now.format("%H-%M-%S").to_string();
-    let preset_raw = if s.preset_slug.trim().is_empty() {
-        "scrcpy"
-    } else {
-        &s.preset_slug
-    };
-    let preset_slug = sanitize_slug(preset_raw, false);
-
-    let res_raw = if s.camera_size.trim().is_empty() {
-        if s.camera_ar.trim().is_empty() {
-            "auto"
-        } else {
-            &s.camera_ar
-        }
-    } else {
-        &s.camera_size
-    };
-    let res_slug = sanitize_slug(res_raw, true);
-    let fps_slug = if s.camera_fps > 0 {
-        format!("{}fps", s.camera_fps)
-    } else {
-        "auto".to_string()
-    };
-
     let tmpl = if s.record_filename_template.trim().is_empty() {
         "YT_{date}_{time}"
     } else {
         &s.record_filename_template
     };
 
-    let mut name = replace_case_insensitive(tmpl, "{date}", &date_str);
-    name = replace_case_insensitive(&name, "{time}", &time_str);
-    name = replace_case_insensitive(&name, "{preset}", &preset_slug);
-    name = replace_case_insensitive(&name, "{res}", &res_slug);
-    name = replace_case_insensitive(&name, "{fps}", &fps_slug);
-    name = sanitize_filename(&name);
+    let mut name = render_recording_filename_template(tmpl, s, now);
+    if needs_filename_sanitization(&name) {
+        name = sanitize_filename(&name);
+    }
     if name.is_empty() {
-        name = format!("YT_{date_str}_{time_str}");
+        let _ = write!(
+            name,
+            "YT_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+            now.year(),
+            now.month(),
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
     }
 
     let ext = if s.record_format == "mkv" {
@@ -701,7 +823,7 @@ pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<L
     } else {
         ".mp4"
     };
-    if !name.to_lowercase().ends_with(ext) {
+    if !ends_with_ascii_ci(&name, ext) {
         name.push_str(ext);
     }
 
@@ -711,6 +833,86 @@ pub fn resolve_record_path(s: &StudioSettings, record_dir: &str, now: DateTime<L
         record_dir.trim()
     };
     Path::new(base).join(name).to_string_lossy().into_owned()
+}
+
+fn render_recording_filename_template(
+    tmpl: &str,
+    s: &StudioSettings,
+    now: DateTime<Local>,
+) -> String {
+    let bytes = tmpl.as_bytes();
+    let mut out = String::with_capacity(tmpl.len() + 32);
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let rest = &bytes[i..];
+            if starts_with_ascii_ci(rest, b"{date}") {
+                out.push_str(&tmpl[last..i]);
+                let _ = write!(out, "{:04}-{:02}-{:02}", now.year(), now.month(), now.day());
+                i += 6;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{time}") {
+                out.push_str(&tmpl[last..i]);
+                let _ = write!(
+                    out,
+                    "{:02}-{:02}-{:02}",
+                    now.hour(),
+                    now.minute(),
+                    now.second()
+                );
+                i += 6;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{preset}") {
+                out.push_str(&tmpl[last..i]);
+                let preset_raw = if s.preset_slug.trim().is_empty() {
+                    "scrcpy"
+                } else {
+                    &s.preset_slug
+                };
+                push_sanitized_slug(&mut out, preset_raw);
+                i += 8;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{res}") {
+                out.push_str(&tmpl[last..i]);
+                let res_raw = if s.camera_size.trim().is_empty() {
+                    if s.camera_ar.trim().is_empty() {
+                        "auto"
+                    } else {
+                        &s.camera_ar
+                    }
+                } else {
+                    &s.camera_size
+                };
+                push_sanitized_slug(&mut out, res_raw);
+                i += 5;
+                last = i;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"{fps}") {
+                out.push_str(&tmpl[last..i]);
+                if s.camera_fps > 0 {
+                    let _ = write!(out, "{}fps", s.camera_fps);
+                } else {
+                    out.push_str("auto");
+                }
+                i += 5;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out.push_str(&tmpl[last..]);
+    out
 }
 
 pub fn build_obs_arguments(s: &StudioSettings) -> String {
@@ -960,13 +1162,16 @@ fn round_half_to_even(x: f64) -> f64 {
 }
 
 fn parse_pixel_pair(text: &str) -> Option<(i32, i32)> {
-    static RX_SZ: OnceLock<Option<Regex>> = OnceLock::new();
-    let rx = RX_SZ
-        .get_or_init(|| Regex::new(r"(?i)^(\d+)x(\d+)$").ok())
-        .as_ref()?;
-    let caps = rx.captures(text)?;
-    let w = caps.get(1)?.as_str().parse::<i32>().ok()?;
-    let h = caps.get(2)?.as_str().parse::<i32>().ok()?;
+    let (w_str, h_str) = text.split_once(['x', 'X'])?;
+    if w_str.is_empty()
+        || h_str.is_empty()
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let w = w_str.parse::<i32>().ok()?;
+    let h = h_str.parse::<i32>().ok()?;
     if w > 0 && h > 0 {
         Some((w, h))
     } else {
@@ -1003,10 +1208,12 @@ fn invert_ar_string(ar_trim: &str, ar_ratio: f64) -> String {
 }
 
 pub fn parse_orientation_deg(orient: &str) -> i32 {
-    let mut raw = orient.trim().to_lowercase();
-    if let Some(stripped) = raw.strip_prefix("flip") {
-        raw = stripped.to_string();
-    }
+    let trimmed = orient.trim();
+    let raw = if starts_with_ascii_ci(trimmed.as_bytes(), b"flip") {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
     raw.parse::<i32>().map(|d| d % 360).unwrap_or(0)
 }
 
@@ -1020,12 +1227,22 @@ fn format_trimmed_float(v: f64) -> String {
     }
 }
 
-fn sanitize_slug(raw: &str, allow_x: bool) -> String {
-    let mut out = String::new();
+#[inline]
+fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+fn ends_with_ascii_ci(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
+fn push_sanitized_slug(out: &mut String, raw: &str) {
     let mut prev_us = false;
     for ch in raw.chars() {
-        let ok = ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || (allow_x && ch == 'x');
-        if ok {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
             out.push(ch);
             prev_us = false;
         } else if !prev_us {
@@ -1033,11 +1250,21 @@ fn sanitize_slug(raw: &str, allow_x: bool) -> String {
             prev_us = true;
         }
     }
-    out
+}
+
+#[inline]
+fn needs_filename_sanitization(raw: &str) -> bool {
+    raw.trim().len() != raw.len()
+        || raw.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+            )
+        })
 }
 
 fn sanitize_filename(raw: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len());
     let mut prev_us = false;
     for ch in raw.chars() {
         if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
@@ -1053,18 +1280,90 @@ fn sanitize_filename(raw: &str) -> String {
     out.trim().to_string()
 }
 
+#[allow(dead_code)]
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let lower_hay = haystack.to_lowercase();
-    let lower_needle = needle.to_lowercase();
-    let mut result = String::with_capacity(haystack.len());
-    let mut pos = 0usize;
-    while let Some(found) = lower_hay[pos..].find(&lower_needle) {
-        result.push_str(&haystack[pos..pos + found]);
-        result.push_str(replacement);
-        pos += found + needle.len();
+    if needle.is_empty() {
+        return haystack.to_string();
     }
-    result.push_str(&haystack[pos..]);
-    result
+    if needle.is_ascii() {
+        let h_bytes = haystack.as_bytes();
+        let n_bytes = needle.as_bytes();
+        let n_len = n_bytes.len();
+        if h_bytes.len() < n_len {
+            return haystack.to_string();
+        }
+        let first = n_bytes[0];
+        let mut out = String::with_capacity(haystack.len());
+        let mut last = 0usize;
+        let mut i = 0usize;
+        while i + n_len <= h_bytes.len() {
+            if h_bytes[i].eq_ignore_ascii_case(&first)
+                && h_bytes[i..i + n_len].eq_ignore_ascii_case(n_bytes)
+            {
+                out.push_str(&haystack[last..i]);
+                out.push_str(replacement);
+                i += n_len;
+                last = i;
+            } else {
+                i += 1;
+            }
+        }
+        if last == 0 {
+            return haystack.to_string();
+        }
+        out.push_str(&haystack[last..]);
+        return out;
+    }
+
+    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() {
+        return haystack.to_string();
+    }
+    let chars: Vec<(usize, char)> = haystack.char_indices().collect();
+    let mut out = String::with_capacity(haystack.len());
+    let mut last_byte = 0usize;
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let mut ci = idx;
+        let mut ni = 0usize;
+        let mut matched = true;
+        while ni < needle_lower.len() {
+            if ci >= chars.len() {
+                matched = false;
+                break;
+            }
+            for lc in chars[ci].1.to_lowercase() {
+                if ni >= needle_lower.len() || lc != needle_lower[ni] {
+                    matched = false;
+                    break;
+                }
+                ni += 1;
+            }
+            if !matched {
+                break;
+            }
+            ci += 1;
+        }
+        if matched && ni == needle_lower.len() {
+            let start_byte = chars[idx].0;
+            let end_byte = if ci < chars.len() {
+                chars[ci].0
+            } else {
+                haystack.len()
+            };
+            out.push_str(&haystack[last_byte..start_byte]);
+            out.push_str(replacement);
+            last_byte = end_byte;
+            idx = ci;
+        } else {
+            idx += 1;
+        }
+    }
+    if last_byte == 0 {
+        return haystack.to_string();
+    }
+    out.push_str(&haystack[last_byte..]);
+    out
 }
 
 #[cfg(test)]
@@ -1433,5 +1732,239 @@ mod tests {
         assert_eq!(safe.camera_fps, 0);
         assert!(!safe.h264_high_profile);
         assert_eq!(safe.camera_select_mode, "facing");
+    }
+
+    #[test]
+    fn high_res_presets_emit_explicit_dimensions_and_ignore_auto_render_driver() {
+        let presets = builtin_presets();
+        let p1600 = presets.iter().find(|p| p.id == "youtube-1440p60").unwrap();
+        let p4k = presets.iter().find(|p| p.id == "youtube-4k-uhd").unwrap();
+        let cmd1600 = build_scrcpy_command(&p1600.settings, "scrcpy.exe", ".", 4, None, None);
+        let cmd4k = build_scrcpy_command(&p4k.settings, "scrcpy.exe", ".", 4, None, None);
+        assert!(cmd1600
+            .args
+            .contains(&"--camera-size=2560x1600".to_string()));
+        assert!(cmd4k.args.contains(&"--camera-size=3840x2160".to_string()));
+
+        let auto_rd = StudioSettings {
+            render_driver: "auto".to_string(),
+            ..StudioSettings::default()
+        };
+        let cmd_rd = build_scrcpy_command(&auto_rd, "scrcpy.exe", ".", 4, None, None);
+        assert!(!cmd_rd.args.iter().any(|a| a.starts_with("--render-driver")));
+    }
+
+    #[test]
+    fn replace_case_insensitive_handles_unicode_length_changes_without_panicking() {
+        assert_eq!(
+            replace_case_insensitive("İSTANBUL_{DATE}_cam", "{date}", "2026-12-25"),
+            "İSTANBUL_2026-12-25_cam"
+        );
+        assert_eq!(
+            replace_case_insensitive("straße_ẞ_{TIME}", "{time}", "120000"),
+            "straße_ẞ_120000"
+        );
+    }
+
+    #[test]
+    fn scrcpy_version_gating_covers_unknown_3_4_and_5() {
+        let s = StudioSettings {
+            camera_facing: "back".to_string(),
+            camera_torch_mode: TorchMode::Always,
+            background_color: "#112233".to_string(),
+            keep_active: true,
+            video_codec: "vp9".to_string(),
+            ignore_encoder_constraints: true,
+            ..StudioSettings::default()
+        };
+
+        // Unknown (0, 0) treated conservatively as 3.0
+        let v0 = build_scrcpy_command_with_version(&s, "scrcpy", ".", 0, 0, None, None);
+        assert!(!v0.args.contains(&"--camera-torch".to_string()));
+        assert!(!v0.args.iter().any(|a| a.starts_with("--background-color=")));
+        assert!(!v0.args.contains(&"--keep-active".to_string()));
+        assert!(v0.args.contains(&"--video-codec=h264".to_string()));
+        assert!(!v0
+            .args
+            .contains(&"--ignore-video-encoder-constraints".to_string()));
+
+        // scrcpy 3.3
+        let v3 = build_scrcpy_command_with_version(&s, "scrcpy", ".", 3, 3, None, None);
+        assert!(!v3.args.contains(&"--camera-torch".to_string()));
+        assert!(v3.args.contains(&"--video-codec=h264".to_string()));
+
+        // scrcpy 4.0 enables torch/bg/keep-active, still gates vp9 & ignore-encoder-constraints to 4.1
+        let v40 = build_scrcpy_command_with_version(&s, "scrcpy", ".", 4, 0, None, None);
+        assert!(v40.args.contains(&"--camera-torch".to_string()));
+        assert!(v40.args.contains(&"--background-color=112233".to_string()));
+        assert!(v40.args.contains(&"--keep-active".to_string()));
+        assert!(v40.args.contains(&"--video-codec=h264".to_string()));
+        assert!(!v40
+            .args
+            .contains(&"--ignore-video-encoder-constraints".to_string()));
+
+        // scrcpy 4.1 and 5.0 enable everything
+        for (maj, min) in [(4, 1), (5, 0)] {
+            let v = build_scrcpy_command_with_version(&s, "scrcpy", ".", maj, min, None, None);
+            assert!(v.args.contains(&"--camera-torch".to_string()));
+            assert!(v.args.contains(&"--video-codec=vp9".to_string()));
+            assert!(v
+                .args
+                .contains(&"--ignore-video-encoder-constraints".to_string()));
+        }
+    }
+
+    #[test]
+    fn settings_require_restart_detects_all_launch_fields_and_ignores_obs() {
+        let base = StudioSettings::default();
+        assert!(!settings_require_restart(&base, Some(&base), true));
+
+        // Non-restart OBS / color-grade fields
+        let mut obs_only = base.clone();
+        obs_only.live_zoom = 1.8;
+        obs_only.obs_color_brightness = 0.2;
+        obs_only.color_grade.pro_mode_enabled = true;
+        obs_only.color_grade.exposure = 0.4;
+        obs_only.camera_mode = CameraMode::Photo;
+        assert!(!settings_require_restart(&obs_only, Some(&base), true));
+
+        // Newly covered launch fields must trigger restart while running
+        let mut m = base.clone();
+        m.video_encoder = "c2.android.avc.encoder".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+        assert!(!settings_require_restart(&m, Some(&base), false));
+
+        let mut m = base.clone();
+        m.max_fps = 30;
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.audio_codec = "opus".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.audio_encoder = "c2.android.aac.encoder".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.no_playback = true;
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.serial = "ABC123".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.connection_mode = "tcpip".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.window_title = "CustomCam".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        let mut m = base.clone();
+        m.render_driver = "vulkan".to_string();
+        assert!(settings_require_restart(&m, Some(&base), true));
+
+        // Photo mode horizontal flip does not force restart
+        let mut p1 = base.clone();
+        p1.camera_mode = CameraMode::Photo;
+        p1.capture_orientation = "90".to_string();
+        let mut p2 = p1.clone();
+        p2.capture_orientation = "flip90".to_string();
+        assert!(!settings_require_restart(&p2, Some(&p1), true));
+    }
+
+    #[test]
+    fn zoom_and_hwdec_gating_and_restart_checks() {
+        let base = StudioSettings {
+            camera_zoom: 2.25,
+            hwdec: "d3d11va".to_string(),
+            ..StudioSettings::default()
+        };
+
+        // scrcpy 3 omits both zoom and hwdec
+        let v3 = build_scrcpy_command(&base, "scrcpy.exe", "/tmp", 3, None, None);
+        assert!(!v3.args.iter().any(|a| a.starts_with("--camera-zoom=")));
+        assert!(!v3.args.iter().any(|a| a.starts_with("--hwdec=")));
+
+        // scrcpy 4 includes --camera-zoom but omits --hwdec
+        let v4 = build_scrcpy_command(&base, "scrcpy.exe", "/tmp", 4, None, None);
+        assert!(v4.args.contains(&"--camera-zoom=2.25".to_string()));
+        assert!(!v4.args.iter().any(|a| a.starts_with("--hwdec=")));
+
+        // scrcpy 5 includes both --camera-zoom and --hwdec
+        let v5 = build_scrcpy_command(&base, "scrcpy.exe", "/tmp", 5, None, None);
+        assert!(v5.args.contains(&"--camera-zoom=2.25".to_string()));
+        assert!(v5.args.contains(&"--hwdec=d3d11va".to_string()));
+
+        // zoom=1.0 is default and omitted
+        let mut unit_zoom = base.clone();
+        unit_zoom.camera_zoom = 1.0;
+        let v5_unit = build_scrcpy_command(&unit_zoom, "scrcpy.exe", "/tmp", 5, None, None);
+        assert!(!v5_unit.args.iter().any(|a| a.starts_with("--camera-zoom=")));
+
+        // Both fields trigger restart when running
+        let def = StudioSettings::default();
+        let mut z = def.clone();
+        z.camera_zoom = 1.5;
+        assert!(settings_require_restart(&z, Some(&def), true));
+        assert!(!settings_require_restart(&z, Some(&def), false));
+
+        let mut h = def.clone();
+        h.hwdec = "dxva2".to_string();
+        assert!(settings_require_restart(&h, Some(&def), true));
+        assert!(!settings_require_restart(&h, Some(&def), false));
+    }
+
+    #[test]
+    fn resolve_record_path_handles_mixed_case_repeated_unknown_and_nested_tokens() {
+        let fixed_dt = Local.with_ymd_and_hms(2026, 12, 30, 8, 5, 9).unwrap();
+        let s = StudioSettings {
+            record_filename_template: "{DATE}_{TiMe}_{Preset}_{RES}_{Fps}_{DATE}_{unknown}_{{fps}}"
+                .to_string(),
+            preset_slug: "YouTube 4K!".to_string(),
+            camera_size: "1920x1080".to_string(),
+            camera_fps: 60,
+            record_format: "mkv".to_string(),
+            ..StudioSettings::default()
+        };
+        let path = resolve_record_path(&s, "/recs", fixed_dt);
+        assert!(
+            path.ends_with(
+                "2026-12-30_08-05-09_YouTube_4K__1920x1080_60fps_2026-12-30_{unknown}_{60fps}.mkv"
+            ),
+            "unexpected resolved path: {path}"
+        );
+
+        // Empty / whitespace template falls back to YT_{date}_{time}
+        let empty_tmpl = StudioSettings {
+            record_filename_template: "   ".to_string(),
+            record_format: "mp4".to_string(),
+            ..StudioSettings::default()
+        };
+        let fallback_path = resolve_record_path(&empty_tmpl, "/recs", fixed_dt);
+        assert!(
+            fallback_path.ends_with("YT_2026-12-30_08-05-09.mp4"),
+            "unexpected fallback path: {fallback_path}"
+        );
+
+        // Existing uppercase extension is not duplicated
+        let has_ext = StudioSettings {
+            record_filename_template: "clip_{DATE}.MKV".to_string(),
+            record_format: "mkv".to_string(),
+            ..StudioSettings::default()
+        };
+        let ext_path = resolve_record_path(&has_ext, "/recs", fixed_dt);
+        assert!(ext_path.ends_with("clip_2026-12-30.MKV"));
+        assert!(!ext_path.ends_with(".MKV.mkv"));
+
+        // replace_case_insensitive edge cases
+        assert_eq!(replace_case_insensitive("", "{date}", "x"), "");
+        assert_eq!(replace_case_insensitive("abc", "", "x"), "abc");
+        assert_eq!(
+            replace_case_insensitive("{FPS}-{fps}-{Fps}-{foo}", "{fps}", "60fps"),
+            "60fps-60fps-60fps-{foo}"
+        );
     }
 }
