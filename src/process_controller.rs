@@ -508,6 +508,33 @@ pub async fn export_graded_recording(
 
 static FFMPEG_HW_ENCODER_CACHE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 
+async fn ffmpeg_encoder_can_initialize(ffmpeg_path: &str, encoder: &str) -> bool {
+    let out = run_tool_async(
+        ffmpeg_path,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:d=0.04:r=25",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "null",
+            "-",
+        ],
+        5_000,
+    )
+    .await;
+    out.exit_code == 0
+}
+
 pub async fn probe_ffmpeg_hw_h264_encoder(ffmpeg_path: &str) -> String {
     let cache = FFMPEG_HW_ENCODER_CACHE.get_or_init(|| Mutex::new(None));
     if let Some((cached_path, cached_enc)) = cache.lock().await.clone() {
@@ -516,27 +543,141 @@ pub async fn probe_ffmpeg_hw_h264_encoder(ffmpeg_path: &str) -> String {
         }
     }
     let out = run_tool_async(ffmpeg_path, &["-hide_banner", "-encoders"], 5_000).await;
-    let selected = if out.exit_code == 0 {
+    let mut selected = "libx264".to_string();
+    if out.exit_code == 0 {
         let txt = out.stdout.as_str();
-        if txt.contains("h264_nvenc") {
-            "h264_nvenc"
-        } else if txt.contains("h264_qsv") {
-            "h264_qsv"
-        } else if txt.contains("h264_amf") {
-            "h264_amf"
-        } else {
-            "libx264"
+        for cand in ["h264_nvenc", "h264_qsv", "h264_amf"] {
+            if txt.contains(cand) && ffmpeg_encoder_can_initialize(ffmpeg_path, cand).await {
+                selected = cand.to_string();
+                break;
+            }
         }
-    } else {
-        "libx264"
     }
-    .to_string();
     *cache.lock().await = Some((ffmpeg_path.to_string(), selected.clone()));
     selected
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_ffmpeg_graded_export_once<F>(
+    ffmpeg_path: &str,
+    input_path: &str,
+    vf: &str,
+    tmp_path: &Path,
+    tmp_str: &str,
+    encoder: &str,
+    cancel_flag: &Arc<AtomicBool>,
+    on_progress: &mut F,
+) -> Result<(), (bool, String)>
+where
+    F: FnMut(f64, &str) + Send,
+{
+    let _ = std::fs::remove_file(tmp_path);
+
+    let mut cmd = Command::new(ffmpeg_path);
+    cmd.args(["-y", "-i", input_path, "-vf", vf, "-c:v", encoder]);
+    match encoder {
+        "h264_nvenc" => {
+            cmd.args(["-cq", "19", "-preset", "p4"]);
+        }
+        "h264_qsv" => {
+            cmd.args(["-global_quality", "19", "-preset", "fast"]);
+        }
+        "h264_amf" => {
+            cmd.args(["-qp_i", "19", "-qp_p", "19", "-quality", "balanced"]);
+        }
+        _ => {
+            cmd.args(["-crf", "18", "-preset", "fast"]);
+        }
+    }
+    cmd.args([
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        tmp_str,
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    platform::configure_no_window(&mut cmd);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (false, format!("Failed spawning ffmpeg export: {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let stderr_task = stderr.map(|se| {
+        tokio::spawn(async move {
+            let mut buf = String::new();
+            let mut reader = BufReader::new(se);
+            let _ = reader.read_to_string(&mut buf).await;
+            buf
+        })
+    });
+
+    on_progress(0.0, encoder);
+    if let Some(so) = stdout {
+        let mut lines = BufReader::new(so).lines();
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
+                let _ = std::fs::remove_file(tmp_path);
+                return Err((true, "Export canceled.".to_string()));
+            }
+            match tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Some(val) = line.strip_prefix("out_time_us=") {
+                        if let Ok(us) = val.trim().parse::<f64>() {
+                            on_progress((us / 1_000_000.0).max(0.0), encoder);
+                        }
+                    } else if line.trim() == "progress=end" {
+                        break;
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = child.kill().await;
+        let _ = std::fs::remove_file(tmp_path);
+        return Err((true, "Export canceled.".to_string()));
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| (false, format!("FFmpeg wait failed: {e}")))?;
+    let stderr_txt = if let Some(t) = stderr_task {
+        t.await.unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if status.success() {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(tmp_path);
+        Err((
+            false,
+            format!(
+                "FFmpeg graded export failed ({encoder}): {}",
+                stderr_txt.trim()
+            ),
+        ))
+    }
+}
+
 /// Graded FFmpeg export with HW encoder auto-detection (`nvenc -> qsv -> amf -> libx264`),
-/// `-progress pipe:1` streaming progress updates, no fixed 180s timeout, and cancellation support.
+/// runtime fallback to `libx264` on HW failure, `-progress pipe:1` streaming progress updates,
+/// no fixed 180s timeout, and cancellation support.
 pub async fn export_graded_recording_with_progress<F>(
     ffmpeg_path: &str,
     input_path: &str,
@@ -566,108 +707,56 @@ where
     let tmp_path = parent.join(format!("{stem}_Graded.tmp.mp4"));
     let out_str = out_path.to_string_lossy().into_owned();
     let tmp_str = tmp_path.to_string_lossy().into_owned();
-    let _ = std::fs::remove_file(&tmp_path);
 
     let escaped = escape_ffmpeg_filter_path(cube_lut_path);
     let vf = format!("lut3d=file='{escaped}':interp=tetrahedral");
 
-    let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-y", "-i", input_path, "-vf", &vf, "-c:v", &encoder]);
-    match encoder.as_str() {
-        "h264_nvenc" => {
-            cmd.args(["-cq", "19", "-preset", "p4"]);
-        }
-        "h264_qsv" => {
-            cmd.args(["-global_quality", "19", "-preset", "fast"]);
-        }
-        "h264_amf" => {
-            cmd.args(["-qp_i", "19", "-qp_p", "19", "-quality", "balanced"]);
-        }
-        _ => {
-            cmd.args(["-crf", "18", "-preset", "fast"]);
-        }
-    }
-    cmd.args([
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "copy",
-        "-movflags",
-        "+faststart",
-        "-progress",
-        "pipe:1",
-        "-nostats",
+    match run_ffmpeg_graded_export_once(
+        ffmpeg_path,
+        input_path,
+        &vf,
+        &tmp_path,
         &tmp_str,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-    platform::configure_no_window(&mut cmd);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AppError::Process(format!("Failed spawning ffmpeg export: {e}")))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let stderr_task = stderr.map(|se| {
-        tokio::spawn(async move {
-            let mut buf = String::new();
-            let mut reader = BufReader::new(se);
-            let _ = reader.read_to_string(&mut buf).await;
-            buf
-        })
-    });
-
-    on_progress(0.0, &encoder);
-    if let Some(so) = stdout {
-        let mut lines = BufReader::new(so).lines();
-        loop {
-            if cancel_flag.load(Ordering::SeqCst) {
-                let _ = child.kill().await;
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(AppError::Process("Export canceled.".to_string()));
+        &encoder,
+        &cancel_flag,
+        &mut on_progress,
+    )
+    .await
+    {
+        Ok(()) => {
+            finalize_temp_video(&tmp_path, &out_path)?;
+            Ok(out_str)
+        }
+        Err((canceled, _)) if canceled => Err(AppError::Process("Export canceled.".to_string())),
+        Err((_, hw_err)) if encoder != "libx264" => {
+            if let Some(cache) = FFMPEG_HW_ENCODER_CACHE.get() {
+                *cache.lock().await = Some((ffmpeg_path.to_string(), "libx264".to_string()));
             }
-            match tokio::time::timeout(Duration::from_millis(250), lines.next_line()).await {
-                Ok(Ok(Some(line))) => {
-                    if let Some(val) = line.strip_prefix("out_time_us=") {
-                        if let Ok(us) = val.trim().parse::<f64>() {
-                            on_progress((us / 1_000_000.0).max(0.0), &encoder);
-                        }
-                    } else if line.trim() == "progress=end" {
-                        break;
-                    }
+            match run_ffmpeg_graded_export_once(
+                ffmpeg_path,
+                input_path,
+                &vf,
+                &tmp_path,
+                &tmp_str,
+                "libx264",
+                &cancel_flag,
+                &mut on_progress,
+            )
+            .await
+            {
+                Ok(()) => {
+                    finalize_temp_video(&tmp_path, &out_path)?;
+                    Ok(out_str)
                 }
-                Ok(Ok(None)) | Ok(Err(_)) => break,
-                Err(_) => continue,
+                Err((canceled, _)) if canceled => {
+                    Err(AppError::Process("Export canceled.".to_string()))
+                }
+                Err((_, sw_err)) => Err(AppError::Process(format!(
+                    "{hw_err}; libx264 fallback also failed: {sw_err}"
+                ))),
             }
         }
-    }
-
-    if cancel_flag.load(Ordering::SeqCst) {
-        let _ = child.kill().await;
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(AppError::Process("Export canceled.".to_string()));
-    }
-
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| AppError::Process(format!("FFmpeg wait failed: {e}")))?;
-    let stderr_txt = if let Some(t) = stderr_task {
-        t.await.unwrap_or_default()
-    } else {
-        String::new()
-    };
-
-    if status.success() {
-        finalize_temp_video(&tmp_path, &out_path)?;
-        Ok(out_str)
-    } else {
-        let _ = std::fs::remove_file(&tmp_path);
-        Err(AppError::Process(format!(
-            "FFmpeg graded export failed ({encoder}): {}",
-            stderr_txt.trim()
-        )))
+        Err((_, err)) => Err(AppError::Process(err)),
     }
 }
 

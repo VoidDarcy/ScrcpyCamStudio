@@ -723,10 +723,21 @@ pub(crate) async fn start_session_internal(
     state: &BackendState,
     skip_obs: bool,
 ) -> Result<(), String> {
+    start_session_inner(app, state, skip_obs, false).await
+}
+
+async fn start_session_inner(
+    app: &AppHandle,
+    state: &BackendState,
+    skip_obs: bool,
+    is_reconnect: bool,
+) -> Result<(), String> {
     let (mut s, mut b, rec_dir, cams, v_encs, without_obs) = {
         let mut g = state.inner.lock().await;
-        if let Some(flag) = g.reconnect_cancel.take() {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !is_reconnect {
+            if let Some(flag) = g.reconnect_cancel.take() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         g.user_requested_stop = false;
         g.save_config_quiet();
@@ -982,7 +993,7 @@ pub(crate) fn spawn_reconnect_supervisor(app: AppHandle, state: BackendState, re
                 }
             }
             let _ = intent.was_photo_stream;
-            if start_session_internal(&app, &state, intent.skip_obs)
+            if start_session_inner(&app, &state, intent.skip_obs, true)
                 .await
                 .is_ok()
             {
@@ -992,7 +1003,12 @@ pub(crate) fn spawn_reconnect_supervisor(app: AppHandle, state: BackendState, re
                 );
                 let _ = app.emit("studio://log", &entry);
                 let mut g = state.inner.lock().await;
-                g.reconnect_cancel = None;
+                if g.reconnect_cancel
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+                {
+                    g.reconnect_cancel = None;
+                }
                 drop(g);
                 let _ = app.emit(
                     "studio://reconnect-state",
@@ -1011,7 +1027,12 @@ pub(crate) fn spawn_reconnect_supervisor(app: AppHandle, state: BackendState, re
 
         {
             let mut g = state.inner.lock().await;
-            g.reconnect_cancel = None;
+            if g.reconnect_cancel
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+            {
+                g.reconnect_cancel = None;
+            }
         }
         let _ = app.emit(
             "studio://reconnect-state",

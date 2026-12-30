@@ -13,9 +13,64 @@ use scrcpy_cam_studio::scrcpy_downloader::{self, GitHubAsset, GitHubRelease};
 use scrcpy_cam_studio::storage;
 #[cfg(feature = "tauri-app")]
 use scrcpy_cam_studio::tauri_app;
+use std::io::Write as _;
 use std::process::ExitCode;
 
+fn append_crash_log(kind: &str, details: &str) {
+    let dir = storage::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("crash.log");
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "[{ts}] [{kind}] {details}");
+    }
+}
+
+fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let msg = format!("{payload} at {loc}");
+        append_crash_log("PANIC", &msg);
+        prev_hook(info);
+    }));
+}
+
+#[cfg(all(windows, feature = "tauri-app"))]
+fn show_fatal_error_dialog(title: &str, message: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR::from_raw(msg_w.as_ptr()),
+            PCWSTR::from_raw(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn main() -> ExitCode {
+    install_panic_hook();
+
     let args: Vec<String> = std::env::args().collect();
 
     if let Some(flag) = args.get(1).map(String::as_str) {
@@ -85,10 +140,25 @@ fn main() -> ExitCode {
 
     #[cfg(feature = "tauri-app")]
     {
+        let is_tour_mode = tour_dir.is_some();
         match tauri_app::run(tour_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
+                append_crash_log("FATAL_STARTUP", &err);
                 eprintln!("Application error: {err}");
+                #[cfg(windows)]
+                if !is_tour_mode {
+                    let log_path = storage::data_dir().join("crash.log");
+                    show_fatal_error_dialog(
+                        "Scrcpy Cam Studio — Startup Error",
+                        &format!(
+                            "Scrcpy Cam Studio failed to start:\n\n{err}\n\nCrash details were appended to:\n{}",
+                            log_path.display()
+                        ),
+                    );
+                }
+                #[cfg(not(windows))]
+                let _ = is_tour_mode;
                 ExitCode::FAILURE
             }
         }

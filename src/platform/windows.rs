@@ -6,7 +6,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -26,16 +26,17 @@ use windows::Win32::System::Console::{
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetClientRect, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
-    GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    EnumWindows, GetClassNameW, GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+    HWND_BOTTOM, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_WINDOWPOSCHANGED, WNDPROC, WS_CAPTION, WS_CHILD,
+    WINDOWPOS, WM_ACTIVATE, WM_CLOSE, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_CHILD,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME, WS_VISIBLE,
 };
 
@@ -114,7 +115,8 @@ impl OwnedJobObject {
             .map_err(|e| AppError::Platform(format!("CreateJobObjectW failed: {e}")))?;
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
         let res = unsafe {
             SetInformationJobObject(
@@ -436,7 +438,7 @@ pub fn align_docked_camera(
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             )
         };
         return;
@@ -454,48 +456,31 @@ pub fn align_docked_camera(
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         )
     };
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct HostDockState {
-    cam_hwnd: isize,
-    geom: DockedGeometry,
-    stage_rect: Option<(i32, i32, i32, i32)>,
-    show: bool,
-}
+const HOST_DOCK_SUBCLASS_ID: usize = 0x5343_5243; // "SCRC"
 
-static HOST_DOCK_STATE: OnceLock<Mutex<HostDockState>> = OnceLock::new();
-static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static DOCKED_CAM_HWND: AtomicIsize = AtomicIsize::new(0);
+static DOCKED_CAM_SHOW: AtomicBool = AtomicBool::new(false);
 static HOOKED_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static IN_WNDPROC_LOCK: AtomicBool = AtomicBool::new(false);
 
-fn dock_state_lock() -> &'static Mutex<HostDockState> {
-    HOST_DOCK_STATE.get_or_init(|| Mutex::new(HostDockState::default()))
-}
-
 pub fn update_host_dock_lock(
     cam_hwnd: isize,
-    geom: DockedGeometry,
-    stage_rect: Option<(i32, i32, i32, i32)>,
+    _geom: DockedGeometry,
+    _stage_rect: Option<(i32, i32, i32, i32)>,
     show: bool,
 ) {
-    if let Ok(mut g) = dock_state_lock().lock() {
-        *g = HostDockState {
-            cam_hwnd,
-            geom,
-            stage_rect,
-            show,
-        };
-    }
+    DOCKED_CAM_SHOW.store(show, Ordering::Release);
+    DOCKED_CAM_HWND.store(cam_hwnd, Ordering::Release);
 }
 
 pub fn clear_host_dock_lock() {
-    if let Ok(mut g) = dock_state_lock().lock() {
-        *g = HostDockState::default();
-    }
+    DOCKED_CAM_HWND.store(0, Ordering::Release);
+    DOCKED_CAM_SHOW.store(false, Ordering::Release);
 }
 
 pub fn install_host_dock_hook(host_hwnd: isize) {
@@ -509,82 +494,89 @@ pub fn install_host_dock_hook(host_hwnd: isize) {
         return;
     }
     let hwnd = HWND(host_hwnd as *mut _);
-    let prev = unsafe {
-        SetWindowLongPtrW(
+    let ok = unsafe {
+        SetWindowSubclass(
             hwnd,
-            GWLP_WNDPROC,
-            host_dock_wndproc as *const () as usize as isize,
+            Some(host_dock_subclass_proc),
+            HOST_DOCK_SUBCLASS_ID,
+            0,
         )
     };
-    ORIG_WNDPROC.store(prev, Ordering::SeqCst);
+    if !ok.as_bool() {
+        HOOKED_HOST_HWND.store(0, Ordering::SeqCst);
+    }
 }
 
-fn align_from_dock_state(host_raw: isize, state: HostDockState) {
-    if state.cam_hwnd == 0 || !is_window_valid(state.cam_hwnd) {
+fn align_docked_camera_async(cam_hwnd: isize, host_hwnd: isize, show_on_top_of_host: bool) {
+    if cam_hwnd == 0 || host_hwnd == 0 || !is_window_valid(cam_hwnd) || !is_window_valid(host_hwnd)
+    {
         return;
     }
-    let minimized = is_host_minimized(host_raw);
-    let (sx, sy, sw, sh) = match state.stage_rect {
-        Some((rx, ry, rw, rh)) if rw > 80 && rh > 80 => {
-            client_rect_to_screen_rect(host_raw, rx, ry, rw, rh)
-        }
-        _ => compute_stage_screen_rect(host_raw),
+    let cam = HWND(cam_hwnd as *mut _);
+    let host = HWND(host_hwnd as *mut _);
+    let host_minimized = is_host_minimized(host_hwnd);
+    let after = if host_minimized { HWND_BOTTOM } else { host };
+    let _ = show_on_top_of_host;
+    let _ = unsafe {
+        SetWindowPos(
+            cam,
+            after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
     };
-    align_docked_camera(
-        state.cam_hwnd,
-        host_raw,
-        sx,
-        sy,
-        sw,
-        sh,
-        state.geom,
-        state.show,
-        minimized,
-    );
 }
 
-unsafe extern "system" fn host_dock_wndproc(
+unsafe extern "system" fn host_dock_subclass_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    uidsubclass: usize,
+    _dwrefdata: usize,
 ) -> LRESULT {
-    let reentrant = IN_WNDPROC_LOCK.swap(true, Ordering::SeqCst);
-    if !reentrant {
-        let state = dock_state_lock().lock().map(|g| *g).unwrap_or_default();
-        let host_raw = hwnd.0 as isize;
-        if state.cam_hwnd != 0 && !is_window_valid(state.cam_hwnd) {
-            clear_host_dock_lock();
-        } else if state.cam_hwnd != 0 && is_window_valid(state.cam_hwnd) {
-            match msg {
-                WM_WINDOWPOSCHANGED => {
-                    if lparam.0 != 0 {
-                        let wp = &*(lparam.0 as *const WINDOWPOS);
-                        let z_changed = (wp.flags.0 & SWP_NOZORDER.0) == 0;
-                        if z_changed {
-                            align_from_dock_state(host_raw, state);
-                        }
-                    }
-                }
-                WM_ACTIVATE => {
-                    align_from_dock_state(host_raw, state);
-                }
-                _ => {}
-            }
-        }
-        IN_WNDPROC_LOCK.store(false, Ordering::SeqCst);
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(host_dock_subclass_proc), uidsubclass);
+        let _ = HOOKED_HOST_HWND.compare_exchange(
+            hwnd.0 as isize,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
     }
 
-    let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
-    if orig != 0 {
-        let orig_proc: WNDPROC = Some(std::mem::transmute::<
-            isize,
-            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-        >(orig));
-        CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
-    } else {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+    if msg == WM_WINDOWPOSCHANGED || msg == WM_ACTIVATE {
+        let cam_hwnd = DOCKED_CAM_HWND.load(Ordering::Acquire);
+        if cam_hwnd != 0 && !IN_WNDPROC_LOCK.swap(true, Ordering::AcqRel) {
+            if !is_window_valid(cam_hwnd) {
+                clear_host_dock_lock();
+            } else {
+                let should_align = match msg {
+                    WM_WINDOWPOSCHANGED => {
+                        if lparam.0 != 0 {
+                            let wp = &*(lparam.0 as *const WINDOWPOS);
+                            (wp.flags.0 & SWP_NOZORDER.0) == 0
+                        } else {
+                            false
+                        }
+                    }
+                    WM_ACTIVATE => true,
+                    _ => false,
+                };
+                if should_align {
+                    let show = DOCKED_CAM_SHOW.load(Ordering::Acquire);
+                    align_docked_camera_async(cam_hwnd, hwnd.0 as isize, show);
+                }
+            }
+            IN_WNDPROC_LOCK.store(false, Ordering::Release);
+        }
     }
+
+    DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
 pub fn undock_camera_window(cam_hwnd: isize, original_style: isize) {

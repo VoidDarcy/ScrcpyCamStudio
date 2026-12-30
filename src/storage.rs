@@ -77,14 +77,73 @@ pub fn custom_app_icon_ico_file() -> PathBuf {
     preview_dir().join("custom_app_icon.ico")
 }
 
+/// Maximum allowed icon PNG dimensions (width or height) and decoded RGBA buffer size (4 MiB).
+pub const MAX_ICON_PNG_DIM: u32 = 1024;
+pub const MAX_ICON_PNG_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum allowed full-resolution photo PNG dimensions and decoded buffer size (256 MiB).
+pub const MAX_PHOTO_PNG_DIM: u32 = 16_384;
+pub const MAX_PHOTO_PNG_BYTES: usize = 256 * 1024 * 1024;
+
+/// Validates PNG header dimensions and decoded output buffer size BEFORE allocating memory.
+pub fn validate_png_bounds(
+    width: u32,
+    height: u32,
+    output_buffer_size: usize,
+    max_dim: u32,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "Invalid {label} PNG dimensions ({width}x{height})."
+        ));
+    }
+    if width > max_dim || height > max_dim {
+        return Err(format!(
+            "{label} PNG dimensions ({width}x{height}) exceed maximum allowed ({max_dim}x{max_dim})."
+        ));
+    }
+    if output_buffer_size == 0 || output_buffer_size > max_bytes {
+        return Err(format!(
+            "{label} PNG decoded buffer ({output_buffer_size} bytes) exceeds maximum allowed ({max_bytes} bytes)."
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes an 8-bit PNG byte slice into packed RGBA8 pixels `(rgba, width, height)`.
 pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(png_bytes),
+        png::Limits {
+            bytes: MAX_ICON_PNG_BYTES,
+        },
+    );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("Invalid PNG icon header: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    let out_size = reader.output_buffer_size();
+    validate_png_bounds(
+        hdr.width,
+        hdr.height,
+        out_size,
+        MAX_ICON_PNG_DIM,
+        MAX_ICON_PNG_BYTES,
+        "icon",
+    )?;
+    let rgba_len = (hdr.width as usize)
+        .checked_mul(hdr.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Icon PNG dimensions overflow buffer size.".to_string())?;
+    if rgba_len > MAX_ICON_PNG_BYTES {
+        return Err(format!(
+            "icon PNG RGBA size ({rgba_len} bytes) exceeds maximum allowed ({MAX_ICON_PNG_BYTES} bytes)."
+        ));
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("Could not decode PNG icon frame: {e}"))?;
@@ -94,21 +153,21 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> 
     let rgba = match info.color_type {
         png::ColorType::Rgba => bytes.to_vec(),
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_len);
             for chunk in bytes.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_len);
             for chunk in bytes.as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_len);
             for &g in bytes {
                 out.extend_from_slice(&[g, g, g, 255]);
             }
@@ -596,5 +655,87 @@ mod tests {
         assert!(validate_open_path("https://evil.example/payload.exe", &allowed).is_err());
         assert!(validate_open_path("ms-msdt:/id PCWDiagnostic", &allowed).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_png_ihdr_only(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        let mut png_bytes = Vec::with_capacity(64);
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(&ihdr);
+        png_bytes.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        png_bytes
+    }
+
+    #[test]
+    fn bounded_png_decode_rejects_oversized_headers_without_oom() {
+        // 2048x2048 exceeds MAX_ICON_PNG_DIM (1024)
+        let icon_bomb = make_png_ihdr_only(2048, 2048);
+        let icon_err = decode_png_rgba(&icon_bomb).unwrap_err();
+        assert!(
+            icon_err.contains("exceed")
+                || icon_err.contains("limit")
+                || icon_err.contains("Invalid"),
+            "unexpected icon error: {icon_err}"
+        );
+
+        // 50000x50000 would demand ~10 GiB if allocated unchecked; must fail cleanly
+        let photo_bomb = make_png_ihdr_only(50_000, 50_000);
+        assert!(decode_png_rgba(&photo_bomb).is_err());
+        assert!(crate::color_grade::encode_png_with_metadata(&photo_bomb, "test", "").is_err());
+        assert!(crate::color_grade::apply_grade_to_png_bytes(
+            &photo_bomb,
+            &crate::models::ColorGradeSettings::default(),
+            None,
+        )
+        .is_err());
+
+        // Direct bounds helper validation
+        assert!(validate_png_bounds(
+            512,
+            512,
+            512 * 512 * 4,
+            MAX_ICON_PNG_DIM,
+            MAX_ICON_PNG_BYTES,
+            "icon"
+        )
+        .is_ok());
+        assert!(
+            validate_png_bounds(0, 512, 0, MAX_ICON_PNG_DIM, MAX_ICON_PNG_BYTES, "icon").is_err()
+        );
+        assert!(validate_png_bounds(
+            1025,
+            16,
+            1025 * 16 * 4,
+            MAX_ICON_PNG_DIM,
+            MAX_ICON_PNG_BYTES,
+            "icon"
+        )
+        .is_err());
+        assert!(validate_png_bounds(
+            1024,
+            1024,
+            MAX_ICON_PNG_BYTES + 1,
+            MAX_ICON_PNG_DIM,
+            MAX_ICON_PNG_BYTES,
+            "icon"
+        )
+        .is_err());
     }
 }

@@ -395,6 +395,41 @@ where
     })
 }
 
+/// Extracts the exact host/IP portion from a `host:port` (or `[ipv6]:port`) string.
+pub fn extract_host_from_host_port(host_port: &str) -> Option<&str> {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() || (!after.is_empty() && !after.starts_with(':')) {
+            return None;
+        }
+        return Some(host);
+    }
+    let (host, port) = trimmed.rsplit_once(':')?;
+    if host.is_empty() || port.is_empty() || host.contains(':') {
+        return None;
+    }
+    Some(host)
+}
+
+/// Compares a candidate `host:port` against an expected host/IP using exact host equality
+/// (preventing prefix false positives such as `192.168.1.1` matching `192.168.1.10:5555`).
+pub fn host_port_matches_host(candidate_host_port: &str, expected_host: &str) -> bool {
+    let expected = expected_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if expected.is_empty() {
+        return false;
+    }
+    extract_host_from_host_port(candidate_host_port)
+        .map(|h| h.eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +502,26 @@ mod tests {
         assert_eq!(step_down_bitrate_mbps(16), Some(12));
         assert_eq!(step_down_bitrate_mbps(12), Some(8));
         assert_eq!(step_down_bitrate_mbps(8), None);
+    }
+
+    #[test]
+    fn host_port_matches_host_prevents_ip_prefix_false_positives() {
+        assert_eq!(
+            extract_host_from_host_port("192.168.1.1:5555"),
+            Some("192.168.1.1")
+        );
+        assert_eq!(
+            extract_host_from_host_port("[fe80::1]:5555"),
+            Some("fe80::1")
+        );
+        assert_eq!(extract_host_from_host_port("192.168.1.1"), None);
+
+        assert!(host_port_matches_host("192.168.1.1:5555", "192.168.1.1"));
+        assert!(!host_port_matches_host("192.168.1.10:5555", "192.168.1.1"));
+        assert!(!host_port_matches_host("192.168.1.100:5555", "192.168.1.1"));
+        assert!(host_port_matches_host("[fe80::1]:42311", "fe80::1"));
+        assert!(!host_port_matches_host("[fe80::10]:42311", "fe80::1"));
+        assert!(host_port_matches_host("Phone.Local:5555", "phone.local"));
+        assert!(!host_port_matches_host("192.168.1.1:5555", ""));
     }
 }

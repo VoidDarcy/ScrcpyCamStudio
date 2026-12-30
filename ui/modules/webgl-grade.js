@@ -1,4 +1,4 @@
-import { LUT_PRESET_INDEX, DEFAULT_COLOR_GRADE } from "./state.js";
+import { LUT_PRESET_INDEX, DEFAULT_COLOR_GRADE, store } from "./state.js";
 import { isGradeActive } from "./grade-math.js";
 import { $ } from "./ipc.js";
 
@@ -331,7 +331,7 @@ export function createWebGLGradeRenderer(canvas) {
 
 export function drawGradeHistogram(sourceCanvas) {
   const histCanvas = $("grade-histogram-canvas");
-  if (!histCanvas || !sourceCanvas || !proGradeOpen) return;
+  if (!histCanvas || !sourceCanvas || !store.proGradeOpen) return;
   const now = performance.now();
   if (now - moduleLastHistMs < 48) return;
   moduleLastHistMs = now;

@@ -1,5 +1,5 @@
 use crate::command_builder;
-use crate::models::{CameraMode, DeviceProfile, StudioSettings};
+use crate::models::{DeviceProfile, StudioSettings};
 use chrono::Local;
 
 pub fn normalized_capture_orientation_for_photo(val: &str) -> &str {
@@ -12,40 +12,7 @@ pub fn evaluate_heavy_changes(
     applied: Option<&StudioSettings>,
     is_running: bool,
 ) -> bool {
-    let Some(applied) = applied else {
-        return false;
-    };
-    if !is_running {
-        return false;
-    }
-    let ori_changed = if s.camera_mode == CameraMode::Photo {
-        normalized_capture_orientation_for_photo(&s.capture_orientation)
-            != normalized_capture_orientation_for_photo(&applied.capture_orientation)
-    } else {
-        s.capture_orientation != applied.capture_orientation
-    };
-    s.camera_facing != applied.camera_facing
-        || s.camera_select_mode != applied.camera_select_mode
-        || s.camera_id != applied.camera_id
-        || s.camera_sizing_mode != applied.camera_sizing_mode
-        || s.camera_size != applied.camera_size
-        || s.camera_ar != applied.camera_ar
-        || s.camera_fps != applied.camera_fps
-        || s.camera_high_speed != applied.camera_high_speed
-        || s.camera_torch_mode != applied.camera_torch_mode
-        || ori_changed
-        || s.capture_orientation_lock != applied.capture_orientation_lock
-        || s.display_orientation != applied.display_orientation
-        || (s.angle - applied.angle).abs() > 0.01
-        || s.crop_enabled != applied.crop_enabled
-        || s.crop != applied.crop
-        || s.video_codec != applied.video_codec
-        || s.video_bitrate_mbps != applied.video_bitrate_mbps
-        || s.audio_enabled != applied.audio_enabled
-        || s.audio_source != applied.audio_source
-        || s.record_enabled != applied.record_enabled
-        || s.record_format != applied.record_format
-        || s.extra_args != applied.extra_args
+    command_builder::settings_require_restart(s, applied, is_running)
 }
 
 pub fn compute_output_preview(record_dir: &str, settings: &StudioSettings) -> String {
@@ -193,5 +160,56 @@ mod tests {
         assert_eq!(dst.camera_facing, "front");
         assert_eq!(dst.camera_fps, 60);
         assert_eq!(dst.camera_ar, "9:16");
+    }
+
+    #[test]
+    fn evaluate_heavy_changes_matches_settings_require_restart_across_all_launch_fields() {
+        let base = StudioSettings::default();
+        let cases: Vec<StudioSettings> = vec![
+            StudioSettings {
+                camera_zoom: 2.0,
+                ..base.clone()
+            },
+            StudioSettings {
+                hwdec: "d3d11va".to_string(),
+                ..base.clone()
+            },
+            StudioSettings {
+                video_encoder: "c2.qti.avc.encoder".to_string(),
+                ..base.clone()
+            },
+            StudioSettings {
+                audio_bitrate_kbps: 256,
+                ..base.clone()
+            },
+            StudioSettings {
+                window_title: "Custom Cam".to_string(),
+                ..base.clone()
+            },
+            StudioSettings {
+                no_playback: true,
+                ..base.clone()
+            },
+            StudioSettings {
+                serial: "192.168.1.42:5555".to_string(),
+                ..base.clone()
+            },
+            StudioSettings {
+                gop_seconds: 5,
+                ..base.clone()
+            },
+            StudioSettings {
+                video_buffer_ms: 120,
+                ..base.clone()
+            },
+        ];
+
+        for variant in &cases {
+            let heavy = evaluate_heavy_changes(variant, Some(&base), true);
+            let restart = command_builder::settings_require_restart(variant, Some(&base), true);
+            assert!(heavy, "expected heavy change for launch-affecting field");
+            assert_eq!(heavy, restart);
+            assert!(!evaluate_heavy_changes(variant, Some(&base), false));
+        }
     }
 }

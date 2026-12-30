@@ -121,9 +121,21 @@ function disconnectPhotoStream() {
   store.photoUse2dFallback = false;
   const canvas = $("photo-live-canvas");
   if (canvas) {
-    canvas.width = 1;
-    canvas.height = 1;
-    canvas.classList.add("hidden");
+    if (canvas.dataset?.ctxMode) {
+      const fresh = document.createElement("canvas");
+      fresh.id = canvas.id;
+      fresh.className = canvas.className;
+      fresh.width = 1;
+      fresh.height = 1;
+      fresh.classList.add("hidden");
+      if (canvas.parentNode) {
+        canvas.parentNode.replaceChild(fresh, canvas);
+      }
+    } else {
+      canvas.width = 1;
+      canvas.height = 1;
+      canvas.classList.add("hidden");
+    }
   }
   const rawCanvas = $("preview-live-raw-canvas");
   if (rawCanvas && !store.mirrorStreamActive) {
@@ -137,6 +149,22 @@ function disconnectPhotoStream() {
   update3dStackVisuals();
 }
 
+function replacePhotoLiveCanvas(oldCanvas) {
+  const fresh = document.createElement("canvas");
+  fresh.id = oldCanvas.id;
+  fresh.className = oldCanvas.className;
+  fresh.width = oldCanvas.width;
+  fresh.height = oldCanvas.height;
+  if (oldCanvas.style?.cssText) {
+    fresh.style.cssText = oldCanvas.style.cssText;
+  }
+  if (oldCanvas.parentNode) {
+    oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+    return fresh;
+  }
+  return oldCanvas;
+}
+
 function renderPhotoVideoFrame(frame) {
   try {
     if (document.hidden) {
@@ -147,7 +175,7 @@ function renderPhotoVideoFrame(frame) {
     const inPhotoView = store.S?.camera_mode === "photo";
 
     if (inPhotoView) {
-      const canvas = $("photo-live-canvas");
+      let canvas = $("photo-live-canvas");
       if (!canvas) return;
       if (vw > 0 && vh > 0 && (canvas.width !== vw || canvas.height !== vh)) {
         canvas.width = vw;
@@ -155,14 +183,23 @@ function renderPhotoVideoFrame(frame) {
       }
       if (store.photoGradeRenderer?.isDisposed?.()) {
         store.photoGradeRenderer = null;
+        canvas = replacePhotoLiveCanvas(canvas);
       }
       if (!store.photoUse2dFallback && !store.photoGradeRenderer) {
-        store.photoGradeRenderer = createWebGLGradeRenderer(canvas);
-        if (store.photoGradeRenderer && store.gradeCustomLutRgb33) {
-          store.photoGradeRenderer.setCustomLut(store.gradeCustomLutRgb33);
+        if (canvas.dataset?.ctxMode === "2d") {
+          canvas = replacePhotoLiveCanvas(canvas);
         }
-        if (!store.photoGradeRenderer) {
+        store.photoGradeRenderer = createWebGLGradeRenderer(canvas);
+        if (store.photoGradeRenderer) {
+          canvas.dataset.ctxMode = "webgl2";
+          if (store.gradeCustomLutRgb33) {
+            store.photoGradeRenderer.setCustomLut(store.gradeCustomLutRgb33);
+          }
+        } else {
           store.photoUse2dFallback = true;
+          // Per HTML Canvas spec, a canvas that already initialized a webgl2 context
+          // returns null for getContext("2d"). Swap in a fresh canvas node for 2D fallback.
+          canvas = replacePhotoLiveCanvas(canvas);
         }
       }
       if (store.photoGradeRenderer) {
@@ -178,8 +215,12 @@ function renderPhotoVideoFrame(frame) {
           drawGradeHistogram(canvas);
         }
       } else {
+        if (canvas.dataset?.ctxMode === "webgl2") {
+          canvas = replacePhotoLiveCanvas(canvas);
+        }
         const ctx = canvas.getContext("2d", { alpha: false });
         if (ctx) {
+          canvas.dataset.ctxMode = "2d";
           ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
         }
       }
