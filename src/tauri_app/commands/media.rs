@@ -217,98 +217,6 @@ pub async fn save_captured_photo_png(
     Ok(build_photo_capture_payload(&app, state.inner(), &out_path, (width, height), &bytes).await)
 }
 
-fn normalize_photo_format(fmt: &str) -> (&'static str, &'static str) {
-    match fmt.trim().to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => ("jpeg", "jpg"),
-        "webp" => ("webp", "webp"),
-        _ => ("png", "png"),
-    }
-}
-
-fn encode_photo_output(
-    png_bytes: &[u8],
-    format: &str,
-    quality: u8,
-    preset_note: &str,
-) -> Result<(Vec<u8>, u32, u32, &'static str), String> {
-    let (fmt_key, ext) = normalize_photo_format(format);
-    let decoder = png::Decoder::new_with_limits(
-        std::io::Cursor::new(png_bytes),
-        png::Limits {
-            bytes: storage::MAX_PHOTO_PNG_BYTES,
-        },
-    );
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("Corrupt PNG image header: {e}"))?;
-    let hdr = reader.info();
-    let out_size = reader.output_buffer_size();
-    storage::validate_png_bounds(
-        hdr.width,
-        hdr.height,
-        out_size,
-        storage::MAX_PHOTO_PNG_DIM,
-        storage::MAX_PHOTO_PNG_BYTES,
-        "photo",
-    )?;
-    let rgba_len = (hdr.width as usize)
-        .checked_mul(hdr.height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "Photo PNG dimensions overflow RGBA buffer size.".to_string())?;
-    if rgba_len > storage::MAX_PHOTO_PNG_BYTES {
-        return Err(format!(
-            "photo PNG RGBA size ({rgba_len} bytes) exceeds maximum allowed ({} bytes).",
-            storage::MAX_PHOTO_PNG_BYTES
-        ));
-    }
-    let mut raw = vec![0u8; out_size];
-    let info = reader
-        .next_frame(&mut raw)
-        .map_err(|e| format!("Failed decoding PNG frame: {e}"))?;
-    let (width, height) = (info.width, info.height);
-
-    if fmt_key == "png" {
-        let encoded =
-            color_grade::encode_png_with_metadata(png_bytes, "Scrcpy Cam Studio 1.2", preset_note)
-                .map_err(|e| e.to_string())?;
-        return Ok((encoded, width, height, ext));
-    }
-
-    let slice = &raw[..info.buffer_size()];
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => slice.to_vec(),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity(rgba_len);
-            for px in slice.as_chunks::<3>().0 {
-                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            out
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity(rgba_len);
-            for px in slice.as_chunks::<2>().0 {
-                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-            }
-            out
-        }
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity(rgba_len);
-            for &g in slice {
-                out.extend_from_slice(&[g, g, g, 255]);
-            }
-            out
-        }
-        png::ColorType::Indexed => {
-            return Err("Indexed PNG input is not supported for conversion.".to_string());
-        }
-    };
-
-    let q = quality.clamp(50, 100);
-    let encoded = color_grade::encode_image_with_format(&rgba, width, height, fmt_key, q)
-        .map_err(|e| e.to_string())?;
-    Ok((encoded, width, height, ext))
-}
-
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[tauri::command]
 pub async fn save_captured_photo_raw(
@@ -350,26 +258,30 @@ pub async fn save_captured_photo_raw(
         return Err("Captured image payload is not a valid PNG.".to_string());
     }
 
-    let graded_bytes = if apply_grade && grade_cfg.is_active() {
-        let custom_lut = load_or_cached_custom_lut(state.inner(), &custom_lut_path).await;
-        let grade_clone = grade_cfg.clone();
-        tokio::task::spawn_blocking(move || {
-            color_grade::apply_grade_to_png_bytes(&raw_bytes, &grade_clone, custom_lut.as_deref())
-        })
-        .await
-        .map_err(|e| format!("Photo grading worker failed: {e}"))?
-        .map_err(|e| e.to_string())?
-    } else {
-        raw_bytes
-    };
-
-    let preset_note = if grade_cfg.is_active() {
+    let grade_active = grade_cfg.is_active();
+    let preset_note = if grade_active {
         format!("LUT: {}", grade_cfg.lut_preset)
     } else {
         String::new()
     };
+    let grade_arg = if apply_grade && grade_active {
+        let custom_lut = load_or_cached_custom_lut(state.inner(), &custom_lut_path).await;
+        Some((grade_cfg, custom_lut))
+    } else {
+        None
+    };
+
     let (final_bytes, width, height, ext) = tokio::task::spawn_blocking(move || {
-        encode_photo_output(&graded_bytes, &photo_format, photo_quality, &preset_note)
+        let grade_ref = grade_arg.as_ref().map(|(cfg, lut)| (cfg, lut.as_deref()));
+        color_grade::process_captured_photo_png(
+            &raw_bytes,
+            grade_ref,
+            &photo_format,
+            photo_quality,
+            "Scrcpy Cam Studio 1.2",
+            &preset_note,
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Photo encode worker failed: {e}"))??;
@@ -437,7 +349,7 @@ pub async fn capture_photo(
             .await
             .map_err(|e| format!("Capture worker failed: {e}"))??;
 
-    let mut bytes = std::fs::read(&tmp_png_path)
+    let bytes = std::fs::read(&tmp_png_path)
         .map_err(|e| format!("Could not read saved photo for preview: {e}"))?;
 
     let grade_active = grade_settings.is_active();
@@ -446,22 +358,28 @@ pub async fn capture_photo(
     } else {
         String::new()
     };
-    if grade_active {
+    let grade_arg = if grade_active {
         let custom_lut = if grade_settings.lut_preset.eq_ignore_ascii_case("custom") {
             load_or_cached_custom_lut(state.inner(), &grade_settings.custom_lut_path).await
         } else {
             None
         };
-        bytes = tokio::task::spawn_blocking(move || {
-            color_grade::apply_grade_to_png_bytes(&bytes, &grade_settings, custom_lut.as_deref())
-        })
-        .await
-        .map_err(|e| format!("Photo grading worker failed: {e}"))?
-        .map_err(|e| e.to_string())?;
-    }
+        Some((grade_settings, custom_lut))
+    } else {
+        None
+    };
 
     let (final_bytes, width, height, ext) = tokio::task::spawn_blocking(move || {
-        encode_photo_output(&bytes, &photo_format, photo_quality, &preset_note)
+        let grade_ref = grade_arg.as_ref().map(|(cfg, lut)| (cfg, lut.as_deref()));
+        color_grade::process_captured_photo_png(
+            &bytes,
+            grade_ref,
+            &photo_format,
+            photo_quality,
+            "Scrcpy Cam Studio 1.2",
+            &preset_note,
+        )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("Photo encode worker failed: {e}"))??;
