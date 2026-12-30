@@ -149,6 +149,26 @@ function getTabButton(tabKey) {
   return document.querySelector(`#studio-tab-group .tab-btn[data-tab="${tabKey}"]`);
 }
 
+let pillOverlayCache = new WeakMap();
+
+function invalidatePillHighlightCache(containerEl) {
+  if (containerEl) {
+    const entry = pillOverlayCache.get(containerEl);
+    if (entry) entry.dirty = true;
+    return;
+  }
+  const tabGroup = $("studio-tab-group");
+  const modeNotch = $("mode-notch");
+  if (tabGroup) {
+    const entry = pillOverlayCache.get(tabGroup);
+    if (entry) entry.dirty = true;
+  }
+  if (modeNotch) {
+    const entry = pillOverlayCache.get(modeNotch);
+    if (entry) entry.dirty = true;
+  }
+}
+
 function initTabCharSpans() {
   document.querySelectorAll("#studio-tab-group .tab-label-live, #mode-notch .tab-label-live").forEach((live) => {
     if (live.dataset.charsReady === "1") return;
@@ -164,6 +184,7 @@ function initTabCharSpans() {
     live.appendChild(frag);
     live.dataset.charsReady = "1";
   });
+  pillOverlayCache = new WeakMap();
 }
 
 function getOffsetLeftIn(el, ancestor) {
@@ -176,58 +197,125 @@ function getOffsetLeftIn(el, ancestor) {
   return left;
 }
 
+function getPillOverlayEntry(containerEl, btnSelector) {
+  let entry = pillOverlayCache.get(containerEl);
+  if (!entry || entry.btnSelector !== btnSelector) {
+    const icons = [];
+    const chars = [];
+    containerEl.querySelectorAll(btnSelector).forEach((btn) => {
+      const iconWrap = btn.querySelector(".icon-swap");
+      if (iconWrap) {
+        const outline = iconWrap.querySelector(".icon-outline");
+        const filled = iconWrap.querySelector(".icon-filled");
+        if (outline && filled) {
+          icons.push({ el: iconWrap, outline, filled, centerX: 0, valid: false, lastEKey: -1 });
+        }
+      }
+      btn.querySelectorAll(".tab-ch").forEach((ch) => {
+        chars.push({ el: ch, centerX: 0, valid: false, lastMode: -1, lastEKey: -1, lastWght: -1 });
+      });
+    });
+    entry = { btnSelector, dirty: true, icons, chars };
+    pillOverlayCache.set(containerEl, entry);
+  }
+  if (entry.dirty) {
+    // Batch all layout reads before any style writes so frame 0 triggers zero forced reflows.
+    let allValid = true;
+    for (let i = 0; i < entry.icons.length; i++) {
+      const item = entry.icons[i];
+      const w = item.el.offsetWidth;
+      if (w > 0) {
+        item.centerX = getOffsetLeftIn(item.el, containerEl) + w * 0.5;
+        item.valid = true;
+      } else {
+        item.valid = false;
+        allValid = false;
+      }
+    }
+    for (let i = 0; i < entry.chars.length; i++) {
+      const item = entry.chars[i];
+      const w = item.el.offsetWidth;
+      if (w > 0) {
+        item.centerX = getOffsetLeftIn(item.el, containerEl) + w * 0.5;
+        item.valid = true;
+      } else {
+        item.valid = false;
+        allValid = false;
+      }
+    }
+    if (allValid && (entry.icons.length > 0 || entry.chars.length > 0)) {
+      entry.dirty = false;
+    }
+  }
+  return entry;
+}
+
 function syncPillHighlightOverlay(containerEl, btnSelector, lensLeft, lensRight) {
   if (!containerEl) return;
   const isNotch = containerEl.id === "mode-notch";
   const baseRgb = isNotch ? [158, 158, 174] : [164, 164, 180];
+  const entry = getPillOverlayEntry(containerEl, btnSelector);
   const pillFactor = (xCenter) => {
     const depth = Math.min(xCenter - lensLeft, lensRight - xCenter);
     const t = Math.max(0, Math.min(1, (depth + 10) / 24));
     return t * t * (3 - 2 * t);
   };
 
-  containerEl.querySelectorAll(btnSelector).forEach((btn) => {
-    const iconWrap = btn.querySelector(".icon-swap");
-    if (iconWrap) {
-      const outline = iconWrap.querySelector(".icon-outline");
-      const filled = iconWrap.querySelector(".icon-filled");
-      const w = iconWrap.offsetWidth;
-      if (w > 0 && outline && filled) {
-        const e = pillFactor(getOffsetLeftIn(iconWrap, containerEl) + w * 0.5);
-        outline.style.opacity = (1 - e).toFixed(3);
-        outline.style.transform = e > 0.001 ? `scale(${(1 - 0.12 * e).toFixed(3)})` : "";
-        filled.style.opacity = e.toFixed(3);
-        filled.style.transform = `scale(${(0.86 + 0.18 * e).toFixed(3)})`;
-      }
-    }
+  for (let i = 0; i < entry.icons.length; i++) {
+    const item = entry.icons[i];
+    if (!item.valid) continue;
+    const e = pillFactor(item.centerX);
+    const eKey = Math.round(e * 1000);
+    if (item.lastEKey === eKey) continue;
+    item.lastEKey = eKey;
+    item.outline.style.opacity = (1 - e).toFixed(3);
+    item.outline.style.transform = e > 0.001 ? `scale(${(1 - 0.12 * e).toFixed(3)})` : "";
+    item.filled.style.opacity = e.toFixed(3);
+    item.filled.style.transform = `scale(${(0.86 + 0.18 * e).toFixed(3)})`;
+  }
 
-    btn.querySelectorAll(".tab-ch").forEach((ch) => {
-      const w = ch.offsetWidth;
-      if (w <= 0) return;
-      const e = pillFactor(getOffsetLeftIn(ch, containerEl) + w * 0.5);
-      if (e <= 0.001) {
-        ch.style.color = "";
-        ch.style.transform = "scale(0.87)";
-        ch.style.fontWeight = "420";
-        ch.style.fontVariationSettings = '"wght" 420, "opsz" 16';
-      } else if (e >= 0.999) {
-        ch.style.color = "#08080a";
-        ch.style.transform = "scale(1)";
-        ch.style.fontWeight = "620";
-        ch.style.fontVariationSettings = '"wght" 620, "opsz" 16';
-      } else {
-        const sc = (0.87 + 0.13 * e).toFixed(4);
-        const wght = Math.round(420 + 200 * e);
-        const r = Math.round(baseRgb[0] + (8 - baseRgb[0]) * e);
-        const g = Math.round(baseRgb[1] + (8 - baseRgb[1]) * e);
-        const b = Math.round(baseRgb[2] + (10 - baseRgb[2]) * e);
-        ch.style.color = `rgb(${r}, ${g}, ${b})`;
-        ch.style.transform = `scale(${sc})`;
+  for (let i = 0; i < entry.chars.length; i++) {
+    const item = entry.chars[i];
+    if (!item.valid) continue;
+    const e = pillFactor(item.centerX);
+    const ch = item.el;
+    if (e <= 0.001) {
+      if (item.lastMode === 0) continue;
+      item.lastMode = 0;
+      item.lastEKey = 0;
+      item.lastWght = 420;
+      ch.style.color = "";
+      ch.style.transform = "scale(0.87)";
+      ch.style.fontWeight = "420";
+      ch.style.fontVariationSettings = '"wght" 420, "opsz" 16';
+    } else if (e >= 0.999) {
+      if (item.lastMode === 2) continue;
+      item.lastMode = 2;
+      item.lastEKey = 1000;
+      item.lastWght = 620;
+      ch.style.color = "#08080a";
+      ch.style.transform = "scale(1)";
+      ch.style.fontWeight = "620";
+      ch.style.fontVariationSettings = '"wght" 620, "opsz" 16';
+    } else {
+      const eKey = Math.round(e * 1000);
+      if (item.lastMode === 1 && item.lastEKey === eKey) continue;
+      item.lastMode = 1;
+      item.lastEKey = eKey;
+      const sc = (0.87 + 0.13 * e).toFixed(4);
+      const wght = Math.round(420 + 200 * e);
+      const r = Math.round(baseRgb[0] + (8 - baseRgb[0]) * e);
+      const g = Math.round(baseRgb[1] + (8 - baseRgb[1]) * e);
+      const b = Math.round(baseRgb[2] + (10 - baseRgb[2]) * e);
+      ch.style.color = `rgb(${r}, ${g}, ${b})`;
+      ch.style.transform = `scale(${sc})`;
+      if (item.lastWght !== wght) {
+        item.lastWght = wght;
         ch.style.fontWeight = String(wght);
         ch.style.fontVariationSettings = `"wght" ${wght}, "opsz" 16`;
       }
-    });
-  });
+    }
+  }
 }
 
 function interpolateTabWidthAtX(centerX, list) {
@@ -679,6 +767,7 @@ function initMaterialTabBar() {
     if (tabRoRaf) return;
     tabRoRaf = requestAnimationFrame(() => {
       tabRoRaf = 0;
+      invalidatePillHighlightCache();
       if (!tabSpring.gliding) snapLiquidTabTo(store.activeTab, true);
       if (!notchSpring.gliding) {
         const curMode = $("mode-notch")?.dataset.mode === "photo" ? "photo" : "video";
@@ -693,6 +782,7 @@ function initMaterialTabBar() {
     initModeNotchGlide(notchEl);
   }
   document.fonts?.ready?.then(() => {
+    invalidatePillHighlightCache();
     if (!tabSpring.gliding) snapLiquidTabTo(store.activeTab, true);
     if (!notchSpring.gliding) {
       const curMode = $("mode-notch")?.dataset.mode === "photo" ? "photo" : "video";
@@ -1123,6 +1213,41 @@ function tickSpringFrame(now) {
   }
 }
 
+let vectorRasterKey = "";
+let vectorRasterImgRef = null;
+let vectorRasterImgSrc = "";
+let previewRenderRafId = 0;
+let previewRenderNeedsSyncGrade = false;
+
+function schedulePreviewRender(syncGrade = false) {
+  if (syncGrade) previewRenderNeedsSyncGrade = true;
+  if (previewRenderRafId) return;
+  previewRenderRafId = requestAnimationFrame(() => {
+    previewRenderRafId = 0;
+    const doSyncGrade = previewRenderNeedsSyncGrade;
+    previewRenderNeedsSyncGrade = false;
+    if (doSyncGrade) syncGradeUi({ skipGlRender: true });
+    renderPreviewDom();
+    if (
+      doSyncGrade &&
+      store.gradeLastPhotoFrame &&
+      store.photoGradeRenderer &&
+      store.photoStreamActive &&
+      store.S?.camera_mode === "photo"
+    ) {
+      store.photoGradeRenderer.render(ensureGradeObj(), {
+        forceRaw: Boolean(store.gradeHoldRaw && store.proGradeFloating),
+        zebras: Boolean(store.photoZebrasEnabled && store.S?.camera_mode === "photo"),
+        splitEnabled: false,
+        splitX: 0.5,
+      });
+      if (store.proGradeOpen) {
+        drawGradeHistogram($("photo-live-canvas"));
+      }
+    }
+  });
+}
+
 function renderPreviewDom() {
   const tile = $("preview-tile");
   if (!tile || !store.S) return;
@@ -1132,35 +1257,44 @@ function renderPreviewDom() {
   if (!stage) return;
   const isPhotoFill = !isMorphing && isPhotoStage && photoFitMode === "cover";
   tile.classList.toggle("photo-fullscreen-tile", isPhotoFill);
+  let tw = 0;
+  let th = 0;
   if (!isMorphing) {
     if (isPhotoFill) {
-      tile.style.width = `${Math.max(120, stage.clientWidth)}px`;
-      tile.style.height = `${Math.max(100, stage.clientHeight)}px`;
+      tw = Math.max(120, stage.clientWidth);
+      th = Math.max(100, stage.clientHeight);
     } else {
       const padX = isPhotoStage ? 48 : 28;
       const padY = isPhotoStage ? 210 : 72;
       const sw = Math.max(120, stage.clientWidth - padX);
       const sh = Math.max(100, stage.clientHeight - padY);
       const ar = spring.aspect.cur;
-      let tw = sw;
-      let th = tw / ar;
-      if (th > sh) {
-        th = sh;
-        tw = th * ar;
+      let rawW = sw;
+      let rawH = rawW / ar;
+      if (rawH > sh) {
+        rawH = sh;
+        rawW = rawH * ar;
       }
-      tile.style.width = `${Math.round(tw)}px`;
-      tile.style.height = `${Math.round(th)}px`;
+      tw = Math.round(rawW);
+      th = Math.round(rawH);
     }
+    const wCss = `${tw}px`;
+    const hCss = `${th}px`;
+    if (tile.style.width !== wCss) tile.style.width = wCss;
+    if (tile.style.height !== hCss) tile.style.height = hCss;
+  } else {
+    const morphRect = tile.getBoundingClientRect();
+    tw = Math.max(120, morphRect.width);
+    th = Math.max(100, morphRect.height);
   }
-  const morphRect = isMorphing ? tile.getBoundingClientRect() : null;
-  const tw = isMorphing ? Math.max(120, morphRect.width) : tile.clientWidth || Math.max(120, stage.clientWidth);
-  const th = isMorphing ? Math.max(100, morphRect.height) : tile.clientHeight || Math.max(100, stage.clientHeight);
 
   tile.classList.toggle("tally-rec", Boolean(store.boot.is_recording || store.S.record_enabled));
   tile.classList.toggle("tally-mic", !store.boot.is_recording && !store.S.record_enabled && Boolean(store.S.audio_enabled));
 
   const scene = $("preview-scene");
-  scene.style.backgroundColor = previewCustomization.custom_preview_bg || "#4682b4";
+  const sceneBg = previewCustomization.custom_preview_bg || "#4682b4";
+  if (scene.style.backgroundColor !== sceneBg) scene.style.backgroundColor = sceneBg;
+  let sceneFilter = "none";
   if (
     Math.abs(spring.bri.cur) > 0.002 ||
     Math.abs(spring.con.cur) > 0.002 ||
@@ -1169,10 +1303,9 @@ function renderPreviewDom() {
     const cssBri = 1 + spring.bri.cur * 0.9;
     const cssCon = 1 + spring.con.cur * 0.9;
     const cssSat = Math.max(0, 1 + spring.sat.cur);
-    scene.style.filter = `brightness(${cssBri.toFixed(3)}) contrast(${cssCon.toFixed(3)}) saturate(${cssSat.toFixed(3)})`;
-  } else {
-    scene.style.filter = "none";
+    sceneFilter = `brightness(${cssBri.toFixed(3)}) contrast(${cssCon.toFixed(3)}) saturate(${cssSat.toFixed(3)})`;
   }
+  if (scene.style.filter !== sceneFilter) scene.style.filter = sceneFilter;
 
   const wrap = $("preview-chicken-wrap");
   const innerW = Math.max(20, tw);
@@ -1181,16 +1314,25 @@ function renderPreviewDom() {
   const py = spring.panY.cur * innerH * 0.36;
   const sx = spring.zoom.cur * spring.mirror.cur * spring.frontScale.cur;
   const sy = spring.zoom.cur * spring.frontScale.cur;
-  wrap.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) rotate(${spring.angle.cur.toFixed(2)}deg) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
+  const wrapTransform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) rotate(${spring.angle.cur.toFixed(2)}deg) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
+  if (wrap.style.transform !== wrapTransform) wrap.style.transform = wrapTransform;
 
-  $("crop-mask-left").style.width = `${(spring.cropL.cur * 100).toFixed(2)}%`;
-  $("crop-mask-left").classList.toggle("hidden", spring.cropL.cur <= 0.002);
-  $("crop-mask-right").style.width = `${(spring.cropR.cur * 100).toFixed(2)}%`;
-  $("crop-mask-right").classList.toggle("hidden", spring.cropR.cur <= 0.002);
-  $("crop-mask-top").style.height = `${(spring.cropT.cur * 100).toFixed(2)}%`;
-  $("crop-mask-top").classList.toggle("hidden", spring.cropT.cur <= 0.002);
-  $("crop-mask-bottom").style.height = `${(spring.cropB.cur * 100).toFixed(2)}%`;
-  $("crop-mask-bottom").classList.toggle("hidden", spring.cropB.cur <= 0.002);
+  const cropL = $("crop-mask-left");
+  const cropLVal = `${(spring.cropL.cur * 100).toFixed(2)}%`;
+  if (cropL.style.width !== cropLVal) cropL.style.width = cropLVal;
+  cropL.classList.toggle("hidden", spring.cropL.cur <= 0.002);
+  const cropR = $("crop-mask-right");
+  const cropRVal = `${(spring.cropR.cur * 100).toFixed(2)}%`;
+  if (cropR.style.width !== cropRVal) cropR.style.width = cropRVal;
+  cropR.classList.toggle("hidden", spring.cropR.cur <= 0.002);
+  const cropT = $("crop-mask-top");
+  const cropTVal = `${(spring.cropT.cur * 100).toFixed(2)}%`;
+  if (cropT.style.height !== cropTVal) cropT.style.height = cropTVal;
+  cropT.classList.toggle("hidden", spring.cropT.cur <= 0.002);
+  const cropB = $("crop-mask-bottom");
+  const cropBVal = `${(spring.cropB.cur * 100).toFixed(2)}%`;
+  if (cropB.style.height !== cropBVal) cropB.style.height = cropBVal;
+  cropB.classList.toggle("hidden", spring.cropB.cur <= 0.002);
 
   $("preview-tilt-guide").classList.toggle("hidden", Math.abs(store.S.angle || 0) < 0.2);
 
@@ -1299,6 +1441,9 @@ function ensurePreviewGradeVectorImg() {
 
 
 function disposePreviewGradeRenderer() {
+  vectorRasterKey = "";
+  vectorRasterImgRef = null;
+  vectorRasterImgSrc = "";
   if (store.previewGradeRenderer) {
     store.previewGradeRenderer.dispose();
     store.previewGradeRenderer = null;
@@ -1335,24 +1480,28 @@ function ensurePreviewGlReady(w, h) {
   return store.previewGradeRenderer;
 }
 
-function applyLiveTileTransform(el, includeMirror) {
+function applyLiveTileTransform(el, includeMirror, cachedTw, cachedTh) {
   if (!el || !store.S) return;
-  const tile = $("preview-tile");
-  const tw = tile?.clientWidth || 320;
-  const th = tile?.clientHeight || 200;
+  let tw = cachedTw;
+  let th = cachedTh;
+  if (!(tw > 0 && th > 0)) {
+    const tile = $("preview-tile");
+    tw = tile?.clientWidth || 320;
+    th = tile?.clientHeight || 200;
+  }
   const px = spring.panX.cur * tw * 0.36;
   const py = spring.panY.cur * th * 0.36;
   const mirrorSign = includeMirror && (store.S.capture_orientation || "").startsWith("flip") ? -1 : 1;
   const sx = spring.zoom.cur * mirrorSign;
   const sy = spring.zoom.cur;
-  if (Math.abs(px) > 0.2 || Math.abs(py) > 0.2 || Math.abs(sx - 1) > 0.002 || Math.abs(sy - 1) > 0.002) {
-    el.style.transform = `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
-  } else {
-    el.style.transform = "";
-  }
+  const nextTransform =
+    Math.abs(px) > 0.2 || Math.abs(py) > 0.2 || Math.abs(sx - 1) > 0.002 || Math.abs(sy - 1) > 0.002
+      ? `translate3d(${px.toFixed(2)}px, ${py.toFixed(2)}px, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`
+      : "";
+  if (el.style.transform !== nextTransform) el.style.transform = nextTransform;
 }
 
-function renderLiveTileWithCurrentGrade() {
+function renderLiveTileWithCurrentGrade(cachedTw, cachedTh) {
   if (document.hidden || !isLiveTiledCameraActive() || !store.S) return;
   const glCanvas = $("preview-grade-canvas");
   const rawCanvas = $("preview-live-raw-canvas");
@@ -1362,6 +1511,7 @@ function renderLiveTileWithCurrentGrade() {
   const g = ensureGradeObj();
   const in3dOptical = Boolean(is3dPhysicallyFanned() && store.S?.camera_mode !== "photo");
   const useMirrorFlip = Boolean(store.photoStreamActive && !store.mirrorStreamActive);
+  let rendered = false;
 
   if (store.mirrorStreamActive && store.lastMirrorFrame) {
     const { w, h, rgba } = store.lastMirrorFrame;
@@ -1374,6 +1524,7 @@ function renderLiveTileWithCurrentGrade() {
         splitEnabled: gradeSplitEnabled && store.proGradeOpen && !store.proGradeFloating && !in3dOptical,
         splitX: gradeSplitPos,
       });
+      rendered = true;
     }
     if (rawCanvas && in3dOptical) {
       if (rawCanvas.width !== w || rawCanvas.height !== h) {
@@ -1392,12 +1543,13 @@ function renderLiveTileWithCurrentGrade() {
       splitEnabled: gradeSplitEnabled && store.proGradeOpen && !store.proGradeFloating && !in3dOptical,
       splitX: gradeSplitPos,
     });
+    rendered = true;
   }
 
   vecWrap.classList.add("grade-hidden-vec");
-  applyLiveTileTransform(glCanvas, useMirrorFlip);
+  applyLiveTileTransform(glCanvas, useMirrorFlip, cachedTw, cachedTh);
   if (rawCanvas) {
-    applyLiveTileTransform(rawCanvas, useMirrorFlip);
+    applyLiveTileTransform(rawCanvas, useMirrorFlip, cachedTw, cachedTh);
     rawCanvas.classList.toggle("hidden", !in3dOptical);
   }
 
@@ -1405,16 +1557,16 @@ function renderLiveTileWithCurrentGrade() {
     if (isGradeActive(g)) {
       glCanvas.classList.remove("hidden");
     } else {
-      glCanvas.style.clipPath = "";
+      if (glCanvas.style.clipPath !== "") glCanvas.style.clipPath = "";
       glCanvas.classList.add("hidden");
     }
     sync3dOpticalClipAndMask();
   } else {
-    glCanvas.style.clipPath = "";
+    if (glCanvas.style.clipPath !== "") glCanvas.style.clipPath = "";
     glCanvas.classList.remove("hidden");
     sync3dOpticalClipAndMask();
   }
-  if (store.proGradeOpen) {
+  if (rendered && store.proGradeOpen) {
     drawGradeHistogram(glCanvas);
   }
 }
@@ -1426,14 +1578,14 @@ function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
   const vecWrap = $("preview-chicken-wrap");
   if (!glCanvas || !vecWrap || !store.S) return;
   if (isLiveTiledCameraActive()) {
-    renderLiveTileWithCurrentGrade();
+    renderLiveTileWithCurrentGrade(tw, th);
     return;
   }
   if (rawCanvas) {
     rawCanvas.classList.add("hidden");
-    rawCanvas.style.transform = "";
+    if (rawCanvas.style.transform !== "") rawCanvas.style.transform = "";
   }
-  glCanvas.style.transform = "";
+  if (glCanvas.style.transform !== "") glCanvas.style.transform = "";
   const g = ensureGradeObj();
   const useGl = Boolean(g.pro_mode_enabled && (!g.bypass || gradeSplitEnabled || store.proGradeOpen));
   if (!useGl) {
@@ -1445,14 +1597,16 @@ function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
   if (store.previewGradeRenderer?.isDisposed?.()) {
     store.previewGradeRenderer = null;
   }
+  let rendererCreated = false;
   if (!store.previewGradeRenderer) {
     store.previewGradeRenderer = createWebGLGradeRenderer(glCanvas);
+    rendererCreated = Boolean(store.previewGradeRenderer);
     if (store.previewGradeRenderer && store.gradeCustomLutRgb33) {
       store.previewGradeRenderer.setCustomLut(store.gradeCustomLutRgb33);
     }
   }
   if (!store.previewGradeRenderer) {
-    glCanvas.style.clipPath = "";
+    if (glCanvas.style.clipPath !== "") glCanvas.style.clipPath = "";
     glCanvas.classList.add("hidden");
     vecWrap.classList.remove("grade-hidden-vec");
     sync3dOpticalClipAndMask();
@@ -1460,7 +1614,7 @@ function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
   }
   const img = ensurePreviewGradeVectorImg();
   if (!img) {
-    glCanvas.style.clipPath = "";
+    if (glCanvas.style.clipPath !== "") glCanvas.style.clipPath = "";
     glCanvas.classList.add("hidden");
     vecWrap.classList.remove("grade-hidden-vec");
     sync3dOpticalClipAndMask();
@@ -1470,50 +1624,73 @@ function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const rw = Math.max(64, Math.round(tw * dpr));
   const rh = Math.max(48, Math.round(th * dpr));
+  let canvasResized = false;
   if (glCanvas.width !== rw || glCanvas.height !== rh) {
     glCanvas.width = rw;
     glCanvas.height = rh;
+    canvasResized = true;
   }
+  let offscreenResized = false;
   if (!gradeSourceOffscreen) {
     gradeSourceOffscreen = document.createElement("canvas");
+    offscreenResized = true;
   }
   if (gradeSourceOffscreen.width !== rw || gradeSourceOffscreen.height !== rh) {
     gradeSourceOffscreen.width = rw;
     gradeSourceOffscreen.height = rh;
+    offscreenResized = true;
   }
-  const sctx = gradeSourceOffscreen.getContext("2d", { alpha: false });
-  if (!sctx) return;
 
-  sctx.fillStyle = previewCustomization.custom_preview_bg || "#4682b4";
-  sctx.fillRect(0, 0, rw, rh);
-
-  sctx.save();
+  const bg = previewCustomization.custom_preview_bg || "#4682b4";
   const isCustomVec = Boolean(previewCustomization.has_custom_preview && img === $("custom-mascot-img"));
-  if (isCustomVec) {
-    sctx.translate(rw * 0.5 + px * dpr, rh * 0.5 + py * dpr);
-    sctx.rotate((angleDeg * Math.PI) / 180);
-    sctx.scale(sx, sy);
-    const natW = img.naturalWidth || 512;
-    const natH = img.naturalHeight || 512;
-    const fitScale = Math.min((rw * 0.86) / natW, (rh * 0.86) / natH);
-    const drawW = natW * fitScale;
-    const drawH = natH * fitScale;
-    sctx.drawImage(img, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
-  } else {
-    sctx.translate(rw * 0.5 + px * dpr, rh + py * dpr);
-    sctx.rotate((angleDeg * Math.PI) / 180);
-    sctx.scale(sx, sy);
-    const natW = img.naturalWidth || 540;
-    const natH = img.naturalHeight || 600;
-    const fitScale = Math.min(rw / natW, rh / natH);
-    const drawW = natW * fitScale;
-    const drawH = natH * fitScale;
-    sctx.drawImage(img, -drawW * 0.5, -drawH, drawW, drawH);
+  const imgSrc = img.currentSrc || img.src || "";
+  const nextRasterKey = `${rw}|${rh}|${bg}|${isCustomVec ? 1 : 0}|${img.naturalWidth || 0}x${img.naturalHeight || 0}|${px.toFixed(1)}|${py.toFixed(1)}|${sx.toFixed(3)}|${sy.toFixed(3)}|${angleDeg.toFixed(2)}`;
+  const needsRaster =
+    rendererCreated ||
+    canvasResized ||
+    offscreenResized ||
+    img !== vectorRasterImgRef ||
+    imgSrc !== vectorRasterImgSrc ||
+    nextRasterKey !== vectorRasterKey;
+
+  if (needsRaster) {
+    const sctx = gradeSourceOffscreen.getContext("2d", { alpha: false });
+    if (!sctx) return;
+
+    sctx.fillStyle = bg;
+    sctx.fillRect(0, 0, rw, rh);
+
+    sctx.save();
+    if (isCustomVec) {
+      sctx.translate(rw * 0.5 + px * dpr, rh * 0.5 + py * dpr);
+      sctx.rotate((angleDeg * Math.PI) / 180);
+      sctx.scale(sx, sy);
+      const natW = img.naturalWidth || 512;
+      const natH = img.naturalHeight || 512;
+      const fitScale = Math.min((rw * 0.86) / natW, (rh * 0.86) / natH);
+      const drawW = natW * fitScale;
+      const drawH = natH * fitScale;
+      sctx.drawImage(img, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+    } else {
+      sctx.translate(rw * 0.5 + px * dpr, rh + py * dpr);
+      sctx.rotate((angleDeg * Math.PI) / 180);
+      sctx.scale(sx, sy);
+      const natW = img.naturalWidth || 540;
+      const natH = img.naturalHeight || 600;
+      const fitScale = Math.min(rw / natW, rh / natH);
+      const drawW = natW * fitScale;
+      const drawH = natH * fitScale;
+      sctx.drawImage(img, -drawW * 0.5, -drawH, drawW, drawH);
+    }
+    sctx.restore();
+
+    store.previewGradeRenderer.uploadFrame(gradeSourceOffscreen);
+    vectorRasterKey = nextRasterKey;
+    vectorRasterImgRef = img;
+    vectorRasterImgSrc = imgSrc;
   }
-  sctx.restore();
 
   const in3dOptical = Boolean(is3dPhysicallyFanned() && store.S?.camera_mode !== "photo");
-  store.previewGradeRenderer.uploadFrame(gradeSourceOffscreen);
   store.previewGradeRenderer.render(g, {
     forceRaw: Boolean(store.gradeHoldRaw && store.proGradeFloating),
     zebras: Boolean(store.photoZebrasEnabled && store.S?.camera_mode === "photo"),
@@ -1525,12 +1702,12 @@ function renderPreviewGradeCanvas(tw, th, px, py, sx, sy, angleDeg) {
     if (isGradeActive(g)) {
       glCanvas.classList.remove("hidden");
     } else {
-      glCanvas.style.clipPath = "";
+      if (glCanvas.style.clipPath !== "") glCanvas.style.clipPath = "";
       glCanvas.classList.add("hidden");
     }
     sync3dOpticalClipAndMask();
   } else {
-    glCanvas.style.clipPath = "";
+    if (glCanvas.style.clipPath !== "") glCanvas.style.clipPath = "";
     glCanvas.classList.remove("hidden");
     vecWrap.classList.add("grade-hidden-vec");
     sync3dOpticalClipAndMask();
@@ -2632,7 +2809,7 @@ function updateWheelPad(prefix, rVal, gVal, bVal) {
   }
 }
 
-function syncGradeUi() {
+function syncGradeUi(opts = {}) {
   if (!store.S) return;
   const g = ensureGradeObj();
   const active = isGradeActive(g);
@@ -2659,13 +2836,17 @@ function syncGradeUi() {
   $("btn-clear-lut")?.classList.toggle("hidden", !hasCustom);
 
   const setGradeSlider = (id, lblId, val, fmt) => {
+    const strVal = String(val);
     const el = $(id);
-    if (el) {
-      el.value = String(val);
+    if (el && (el.value !== strVal || !el.style.getPropertyValue("--pct"))) {
+      el.value = strVal;
       updateRangeFill(el);
     }
     const lbl = $(lblId);
-    if (lbl) lbl.textContent = fmt(Number(val) || 0);
+    if (lbl) {
+      const nextTxt = fmt(Number(val) || 0);
+      if (lbl.textContent !== nextTxt) lbl.textContent = nextTxt;
+    }
   };
   setGradeSlider("slider-grade-lut-int", "lbl-grade-lut-int", g.lut_intensity ?? 1, (v) => `${Math.round(v * 100)}%`);
   setGradeSlider("slider-grade-exp", "lbl-grade-exp", g.exposure || 0, (v) => `${v > 0 ? "+" : ""}${v.toFixed(2)}`);
@@ -2693,7 +2874,8 @@ function syncGradeUi() {
   if (splitHandle) {
     const showSplit = Boolean(store.proGradeOpen && gradeSplitEnabled && g.pro_mode_enabled && !g.bypass);
     splitHandle.classList.toggle("hidden", !showSplit);
-    splitHandle.style.left = `${(gradeSplitPos * 100).toFixed(1)}%`;
+    const splitLeft = `${(gradeSplitPos * 100).toFixed(1)}%`;
+    if (splitHandle.style.left !== splitLeft) splitHandle.style.left = splitLeft;
     splitHandle.setAttribute("aria-valuenow", String(Math.round(gradeSplitPos * 100)));
     if (showSplit && !prevSplitShown) {
       animateReveal(splitHandle, "translate3d(0, 0, 0) scale(0.96)", 260);
@@ -2717,6 +2899,8 @@ function syncGradeUi() {
   if (gradeRecBtn) {
     gradeRecBtn.disabled = !(Boolean(store.selectedRecPath) && active);
   }
+
+  if (opts?.skipGlRender) return;
 
   if (store.gradeLastPhotoFrame && store.photoGradeRenderer && store.photoStreamActive && store.S?.camera_mode === "photo") {
     store.photoGradeRenderer.render(g, {
@@ -4156,8 +4340,7 @@ function wireEvents() {
   $("cam-zebra-btn").onclick = () => {
     store.photoZebrasEnabled = !store.photoZebrasEnabled;
     $("cam-zebra-btn").classList.toggle("active", store.photoZebrasEnabled);
-    syncGradeUi();
-    renderPreviewDom();
+    schedulePreviewRender(true);
   };
   $("btn-lightbox-close").onclick = closePhotoLightbox;
   $("btn-lightbox-open").onclick = () => store.lightboxPhotoItem && invoke("open_path", { path: store.lightboxPhotoItem.full_path }).catch(() => {});
@@ -4193,8 +4376,7 @@ function wireEvents() {
       if (store.gradeHoldRaw === on) return;
       store.gradeHoldRaw = on;
       holdRawBtn.classList.toggle("is-raw", on);
-      syncGradeUi();
-      renderPreviewDom();
+      schedulePreviewRender(true);
     };
     holdRawBtn.addEventListener("pointerdown", (e) => { if (e.button === 0) setRaw(true); });
     ["pointerup", "pointercancel", "pointerleave"].forEach((ev) => holdRawBtn.addEventListener(ev, () => setRaw(false)));
@@ -4634,7 +4816,25 @@ function wireEvents() {
       if (sw.dataset.bg) applyPreviewBg(sw.dataset.bg);
     });
   });
-  $("input-preview-bg")?.addEventListener("input", (e) => applyPreviewBg(e.target.value));
+  let previewBgTimer = null;
+  $("input-preview-bg")?.addEventListener("input", (e) => {
+    const hex = e.target.value;
+    previewCustomization.custom_preview_bg = hex;
+    document.documentElement.style.setProperty("--preview-bg", hex);
+    schedulePreviewRender(false);
+    clearTimeout(previewBgTimer);
+    previewBgTimer = setTimeout(() => {
+      previewBgTimer = null;
+      applyPreviewBg(hex);
+    }, 50);
+  });
+  $("input-preview-bg")?.addEventListener("change", (e) => {
+    if (previewBgTimer) {
+      clearTimeout(previewBgTimer);
+      previewBgTimer = null;
+    }
+    applyPreviewBg(e.target.value);
+  });
 
   $("chk-pro-grade-enabled").onchange = (e) => {
     ensureGradeObj().pro_mode_enabled = e.target.checked;
@@ -4652,8 +4852,7 @@ function wireEvents() {
     if (!g.pro_mode_enabled) g.pro_mode_enabled = true;
     g.bypass = false;
     gradeSplitEnabled = !gradeSplitEnabled;
-    syncGradeUi();
-    renderPreviewDom();
+    schedulePreviewRender(true);
   };
   $("btn-grade-3d").onclick = () => {
     grade3dInspect = !grade3dInspect;
@@ -4681,8 +4880,7 @@ function wireEvents() {
       const tileRect = $("preview-tile")?.getBoundingClientRect();
       if (!tileRect || tileRect.width <= 0) return;
       gradeSplitPos = Math.max(0.05, Math.min(0.95, (cx - tileRect.left) / tileRect.width));
-      syncGradeUi();
-      renderPreviewDom();
+      schedulePreviewRender(true);
     };
     splitHandle.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
@@ -4766,8 +4964,7 @@ function wireEvents() {
       g[key] = parseFloat(e.target.value);
       if (!g.pro_mode_enabled && Math.abs(g[key] - defVal) > 0.005) g.pro_mode_enabled = true;
       if (g.bypass) g.bypass = false;
-      syncGradeUi();
-      renderPreviewDom();
+      schedulePreviewRender(true);
       debounceCommitSettings(false);
       debounceObsProGrade();
     };
@@ -4815,8 +5012,7 @@ function wireEvents() {
       gr[`${prefix}_r`] = Number(r.toFixed(4));
       gr[`${prefix}_g`] = Number(gCh.toFixed(4));
       gr[`${prefix}_b`] = Number(b.toFixed(4));
-      syncGradeUi();
-      renderPreviewDom();
+      schedulePreviewRender(true);
       debounceObsProGrade();
     };
     pad.addEventListener("pointerdown", (e) => {
@@ -4879,8 +5075,7 @@ function wireEvents() {
         "aria-valuetext",
         `${Math.round((gr[`${prefix}_r`] || 0) * 100)}, ${Math.round((gr[`${prefix}_g`] || 0) * 100)}, ${Math.round((gr[`${prefix}_b`] || 0) * 100)}`
       );
-      syncGradeUi();
-      renderPreviewDom();
+      schedulePreviewRender(true);
       debounceObsProGrade();
       debounceCommitSettings(true);
     });
@@ -4951,7 +5146,8 @@ function wireEvents() {
   ro.observe($("preview-stage"));
   ro.observe($("photo-viewfinder-stage"));
   window.addEventListener("resize", () => {
-    renderPreviewDom();
+    invalidatePillHighlightCache();
+    schedulePreviewRender(false);
     renderSafeFrameGuide();
     scheduleStageRectSync();
     if (!tabSpring.gliding) snapLiquidTabTo(store.activeTab, true);
@@ -5005,7 +5201,7 @@ async function wireBackendEvents() {
       store.S = e.payload;
       reloadCustomLutIfNeeded();
       syncSettingsUi();
-      syncGradeUi();
+      syncGradeUi({ skipGlRender: true });
       renderPreviewDom();
     }),
     listen("studio://devices", (e) => {

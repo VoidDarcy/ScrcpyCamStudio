@@ -1,16 +1,31 @@
-import { LUT_PRESET_INDEX, DEFAULT_COLOR_GRADE, store } from "./state.js";
+import { store, LUT_PRESET_INDEX, DEFAULT_COLOR_GRADE } from "./state.js";
 import { isGradeActive } from "./grade-math.js";
 import { $ } from "./ipc.js";
 
+const HIST_BINS = 48;
+const moduleRBins = new Uint32Array(HIST_BINS);
+const moduleGBins = new Uint32Array(HIST_BINS);
+const moduleBBins = new Uint32Array(HIST_BINS);
 let moduleHistOffscreen = null;
+let moduleHistOffscreenCtx = null;
 let moduleLastHistMs = 0;
+
+function getFrameSourceDims(source) {
+  if (!source) return { w: 0, h: 0 };
+  return {
+    w: source.displayWidth || source.videoWidth || source.naturalWidth || source.width || source.codedWidth || 0,
+    h: source.displayHeight || source.videoHeight || source.naturalHeight || source.height || source.codedHeight || 0,
+  };
+}
 
 export function createWebGLGradeRenderer(canvas) {
   if (!canvas) return null;
+  // Audited all readbacks across ui/: drawGradeHistogram and media.js executeCapturePhoto
+  // both read synchronously in the same JS turn immediately after renderer.render().
   const gl = canvas.getContext("webgl2", {
     alpha: false,
     antialias: false,
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: false,
     premultipliedAlpha: false,
   });
   if (!gl) return null;
@@ -221,10 +236,14 @@ export function createWebGLGradeRenderer(canvas) {
   gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 33, 33, 33, 0, gl.RGB, gl.UNSIGNED_BYTE, null);
 
   let hasCustomLut = false;
+  let texW = 0;
+  let texH = 0;
   let disposed = false;
   const onContextLost = (ev) => {
     ev.preventDefault();
     disposed = true;
+    texW = 0;
+    texH = 0;
   };
   canvas.addEventListener("webglcontextlost", onContextLost);
   const loc = (n) => gl.getUniformLocation(prog, n);
@@ -270,11 +289,18 @@ export function createWebGLGradeRenderer(canvas) {
       hasCustomLut = true;
     },
     uploadFrame(source) {
-      if (disposed || gl.isContextLost()) return;
+      if (disposed || gl.isContextLost() || !source) return;
+      const { w, h } = getFrameSourceDims(source);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, frameTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      if (w > 0 && h > 0 && texW === w && texH === h) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        texW = w;
+        texH = h;
+      }
     },
     uploadRgbaPixels(width, height, rgbaBytes) {
       if (disposed || gl.isContextLost() || !rgbaBytes || width <= 0 || height <= 0) return;
@@ -282,7 +308,13 @@ export function createWebGLGradeRenderer(canvas) {
       gl.bindTexture(gl.TEXTURE_2D, frameTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+      if (texW === width && texH === height) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+        texW = width;
+        texH = height;
+      }
     },
     render(grade, opts = {}) {
       if (disposed || gl.isContextLost()) return;
@@ -313,6 +345,8 @@ export function createWebGLGradeRenderer(canvas) {
     dispose() {
       if (disposed) return;
       disposed = true;
+      texW = 0;
+      texH = 0;
       canvas.removeEventListener("webglcontextlost", onContextLost);
       try {
         gl.bindTexture(gl.TEXTURE_2D, null);
@@ -333,33 +367,33 @@ export function drawGradeHistogram(sourceCanvas) {
   const histCanvas = $("grade-histogram-canvas");
   if (!histCanvas || !sourceCanvas || !store.proGradeOpen) return;
   const now = performance.now();
-  if (now - moduleLastHistMs < 48) return;
+  if (now - moduleLastHistMs < 120) return;
   moduleLastHistMs = now;
   if (!moduleHistOffscreen) {
     moduleHistOffscreen = document.createElement("canvas");
     moduleHistOffscreen.width = 64;
     moduleHistOffscreen.height = 36;
+    moduleHistOffscreenCtx = moduleHistOffscreen.getContext("2d", { willReadFrequently: true });
   }
-  const octx = moduleHistOffscreen.getContext("2d", { willReadFrequently: true });
+  const octx = moduleHistOffscreenCtx;
   const hctx = histCanvas.getContext("2d");
   if (!octx || !hctx) return;
   octx.clearRect(0, 0, 64, 36);
   octx.drawImage(sourceCanvas, 0, 0, 64, 36);
   const data = octx.getImageData(0, 0, 64, 36).data;
-  const bins = 48;
-  const rBins = new Uint32Array(bins);
-  const gBins = new Uint32Array(bins);
-  const bBins = new Uint32Array(bins);
+  moduleRBins.fill(0);
+  moduleGBins.fill(0);
+  moduleBBins.fill(0);
   for (let i = 0; i < data.length; i += 4) {
-    rBins[Math.min(bins - 1, (data[i] * bins) >> 8)]++;
-    gBins[Math.min(bins - 1, (data[i + 1] * bins) >> 8)]++;
-    bBins[Math.min(bins - 1, (data[i + 2] * bins) >> 8)]++;
+    moduleRBins[Math.min(HIST_BINS - 1, (data[i] * HIST_BINS) >> 8)]++;
+    moduleGBins[Math.min(HIST_BINS - 1, (data[i + 1] * HIST_BINS) >> 8)]++;
+    moduleBBins[Math.min(HIST_BINS - 1, (data[i + 2] * HIST_BINS) >> 8)]++;
   }
   let maxVal = 1;
-  for (let i = 0; i < bins; i++) {
-    if (rBins[i] > maxVal) maxVal = rBins[i];
-    if (gBins[i] > maxVal) maxVal = gBins[i];
-    if (bBins[i] > maxVal) maxVal = bBins[i];
+  for (let i = 0; i < HIST_BINS; i++) {
+    if (moduleRBins[i] > maxVal) maxVal = moduleRBins[i];
+    if (moduleGBins[i] > maxVal) maxVal = moduleGBins[i];
+    if (moduleBBins[i] > maxVal) maxVal = moduleBBins[i];
   }
   const W = histCanvas.width;
   const H = histCanvas.height;
@@ -368,8 +402,8 @@ export function drawGradeHistogram(sourceCanvas) {
   const drawCh = (arr, color) => {
     hctx.beginPath();
     hctx.moveTo(0, H);
-    for (let i = 0; i < bins; i++) {
-      const x = (i / (bins - 1)) * W;
+    for (let i = 0; i < HIST_BINS; i++) {
+      const x = (i / (HIST_BINS - 1)) * W;
       const y = H - (Math.min(1, Math.sqrt(arr[i] / maxVal))) * (H - 3);
       hctx.lineTo(x, y);
     }
@@ -378,9 +412,9 @@ export function drawGradeHistogram(sourceCanvas) {
     hctx.fillStyle = color;
     hctx.fill();
   };
-  drawCh(rBins, "rgba(255, 92, 92, 0.55)");
-  drawCh(gBins, "rgba(92, 224, 132, 0.55)");
-  drawCh(bBins, "rgba(92, 168, 255, 0.55)");
+  drawCh(moduleRBins, "rgba(255, 92, 92, 0.55)");
+  drawCh(moduleGBins, "rgba(92, 224, 132, 0.55)");
+  drawCh(moduleBBins, "rgba(92, 168, 255, 0.55)");
   hctx.globalCompositeOperation = "source-over";
 }
 

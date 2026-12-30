@@ -1274,7 +1274,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   border-radius: var(--md-sys-shape-corner-full);
   background: rgba(23, 23, 34, 0.84);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(10px);
+  contain: layout style;
   flex-wrap: wrap;
   z-index: 15;
 }
@@ -1454,7 +1455,7 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   padding: 6px 8px 6px 14px;
   border-radius: 999px;
   background: rgba(12, 12, 18, 0.78);
-  backdrop-filter: blur(16px);
+  backdrop-filter: blur(10px);
   border: 1px solid var(--coral-border);
   color: #ffd8ce;
   font-size: 12.2px;
@@ -1478,7 +1479,7 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   padding: 6px 14px;
   border-radius: 999px;
   background: rgba(12, 12, 18, 0.82);
-  backdrop-filter: blur(16px);
+  backdrop-filter: blur(10px);
   border: 1px solid rgba(56, 211, 153, 0.5);
   color: #c8f7e4;
   font-size: 12.2px;
@@ -1521,7 +1522,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   border-radius: 16px;
   border: 1.5px solid rgba(255, 255, 255, 0.18);
   background: rgba(23, 23, 34, 0.84);
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(10px);
+  contain: layout style paint;
   color: #dcdce8;
   padding: 0;
   overflow: hidden;
@@ -1604,7 +1606,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   padding: 3px;
   border-radius: var(--md-sys-shape-corner-full);
   background: rgba(23, 23, 34, 0.84);
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(10px);
+  contain: layout style;
   border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
@@ -1688,7 +1691,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   border-radius: var(--md-sys-shape-corner-full);
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: rgba(23, 23, 34, 0.84);
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(10px);
+  contain: layout style;
   color: #e8e8f2;
   display: inline-flex;
   align-items: center;
@@ -1726,7 +1730,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 16px;
   padding: 14px;
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(12px);
+  contain: layout style paint;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1766,7 +1771,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   border-radius: 22px;
   background: rgba(9, 9, 14, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(22px) saturate(1.15);
+  backdrop-filter: blur(12px) saturate(1.15);
+  contain: layout style paint;
   box-shadow: 0 20px 52px rgba(0, 0, 0, 0.56);
   transform-origin: top right;
   transition:
@@ -1887,7 +1893,7 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   opacity: 1 !important;
   background: rgba(10, 10, 18, 0.34);
   border-color: rgba(255, 255, 255, 0.32);
-  backdrop-filter: blur(16px) saturate(1.18);
+  backdrop-filter: blur(12px) saturate(1.18);
   box-shadow:
     0 12px 32px rgba(0, 0, 0, 0.38),
     inset 0 1px 0 rgba(255, 255, 255, 0.16);
@@ -1917,7 +1923,7 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   opacity: 1 !important;
   background: rgba(10, 10, 18, 0.34);
   border-color: rgba(255, 255, 255, 0.32);
-  backdrop-filter: blur(16px) saturate(1.18);
+  backdrop-filter: blur(12px) saturate(1.18);
   box-shadow:
     0 12px 32px rgba(0, 0, 0, 0.38),
     inset 0 1px 0 rgba(255, 255, 255, 0.16);
@@ -2089,7 +2095,8 @@ body:not(.win-maximized) #btn-win-max .icon-restore {
   justify-content: center;
   padding: 24px;
   background: rgba(0, 0, 0, 0.78);
-  backdrop-filter: blur(18px);
+  backdrop-filter: blur(12px);
+  contain: layout style paint;
 }
 
 .photo-lightbox-card {
@@ -4684,7 +4691,7 @@ input[type="range"].coral-slider:active::-webkit-slider-thumb {
   border-radius: 11px;
   background: rgba(14, 14, 22, 0.92);
   border: 1px solid rgba(255, 255, 255, 0.18);
-  backdrop-filter: blur(18px) saturate(1.2);
+  backdrop-filter: blur(12px) saturate(1.2);
   box-shadow:
     0 12px 32px rgba(0, 0, 0, 0.58),
     inset 0 1px 0 rgba(255, 255, 255, 0.12);

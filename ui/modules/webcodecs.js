@@ -16,6 +16,14 @@ export function createStreamController(deps) {
   let fpsCount = 0;
   let fpsDropped = 0;
   let fpsWindowStart = performance.now();
+  let mirrorRafId = 0;
+
+  function cancelMirrorRaf() {
+    if (mirrorRafId) {
+      cancelAnimationFrame(mirrorRafId);
+      mirrorRafId = 0;
+    }
+  }
 
   function tickTelemetry() {
     if (!onTelemetry) return;
@@ -32,6 +40,16 @@ export function createStreamController(deps) {
   }
 
 function disconnectMirrorStream() {
+  if (
+    !store.mirrorWsUrl &&
+    !store.mirrorStreamActive &&
+    !store.lastMirrorFrame &&
+    !store.mirrorWs &&
+    !mirrorRafId
+  ) {
+    return;
+  }
+  cancelMirrorRaf();
   store.mirrorWsUrl = "";
   store.mirrorStreamActive = false;
   store.lastMirrorFrame = null;
@@ -76,13 +94,23 @@ function connectMirrorStream(wsUrl) {
     const expected = w * h * 4;
     if (w < 16 || h < 16 || bytes.byteLength < 6 + expected) return;
     const rgba = bytes.subarray(6, 6 + expected);
+    if (mirrorRafId) {
+      fpsDropped += 1;
+    }
     store.lastMirrorFrame = { w, h, rgba };
-    const firstFrame = !store.mirrorStreamActive;
-    store.mirrorStreamActive = true;
-    renderLiveTileWithCurrentGrade();
-    if (firstFrame) {
-      syncSettingsUi();
-      update3dStackVisuals();
+    if (!mirrorRafId) {
+      mirrorRafId = requestAnimationFrame(() => {
+        mirrorRafId = 0;
+        if (document.hidden || !store.lastMirrorFrame) return;
+        const firstFrame = !store.mirrorStreamActive;
+        store.mirrorStreamActive = true;
+        renderLiveTileWithCurrentGrade();
+        if (firstFrame) {
+          syncSettingsUi();
+          update3dStackVisuals();
+        }
+        tickTelemetry();
+      });
     }
   };
 
@@ -94,6 +122,21 @@ function connectMirrorStream(wsUrl) {
 }
 
 function disconnectPhotoStream() {
+  if (
+    !store.photoWsUrl &&
+    !store.photoStreamActive &&
+    !store.liveTileHasVideoFrame &&
+    !store.photoGotKeyFrame &&
+    !store.photoUseSoftDecode &&
+    !store.photoDecoderCodec &&
+    !store.photoWs &&
+    !store.photoDecoder &&
+    !store.photoGradeRenderer &&
+    !store.gradeLastPhotoFrame &&
+    !store.photoUse2dFallback
+  ) {
+    return;
+  }
   store.photoWsUrl = "";
   store.photoStreamActive = false;
   store.liveTileHasVideoFrame = false;
@@ -322,6 +365,10 @@ function connectPhotoStream(wsUrl) {
   store.photoWs = ws;
 
   ws.onmessage = (ev) => {
+    if (document.hidden) {
+      store.photoGotKeyFrame = false;
+      return;
+    }
     if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 12) return;
     const bytes = new Uint8Array(ev.data);
     const isKey = (bytes[0] & 0x01) !== 0;
@@ -340,6 +387,8 @@ function connectPhotoStream(wsUrl) {
         store.photoGotKeyFrame = true;
       }
       if (dec.decodeQueueSize > 3 && !isKey) {
+        fpsDropped += 1;
+        store.photoGotKeyFrame = false;
         return;
       }
       dec.decode(
