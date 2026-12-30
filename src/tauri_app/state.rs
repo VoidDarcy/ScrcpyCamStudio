@@ -303,6 +303,8 @@ pub struct BackendState {
     pub obs_ws: ObsWsClient,
     pub dl_tx: mpsc::UnboundedSender<DownloadProgress>,
     pub dock_notify: Arc<Notify>,
+    pub dock_sync_scheduled: Arc<std::sync::atomic::AtomicBool>,
+    pub dock_sync_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl InnerState {
@@ -457,12 +459,22 @@ impl InnerState {
         )
     }
 
-    pub fn save_config_quiet(&mut self) {
+    /// Snapshots `AppConfig` with the latest `settings` and assigns a monotonic generation
+    /// while holding `state.inner.lock()`, so atomic disk writes (`fsync`) run outside the lock
+    /// without out-of-order overwrites.
+    pub fn take_config_snapshot(&mut self) -> Option<(AppConfig, u64)> {
         if self.tour_dir.is_some() {
-            return;
+            return None;
         }
         self.config.last_settings = Some(self.settings.clone());
-        let _ = storage::save_config(&self.config);
+        let gen = next_config_write_gen();
+        Some((self.config.clone(), gen))
+    }
+
+    pub fn save_config_quiet(&mut self) {
+        if let Some((cfg, gen)) = self.take_config_snapshot() {
+            spawn_persist_config_snapshot(cfg, gen);
+        }
     }
 
     pub fn tools_status_label(&self) -> String {
@@ -558,6 +570,126 @@ impl InnerState {
     }
 }
 
+#[derive(Default)]
+struct OrderedWriteGate {
+    last_written_gen: u64,
+}
+
+static CONFIG_WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CONFIG_IO_LOCK: OnceLock<std::sync::Mutex<OrderedWriteGate>> = OnceLock::new();
+
+static PRESETS_WRITE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESETS_IO_LOCK: OnceLock<std::sync::Mutex<OrderedWriteGate>> = OnceLock::new();
+
+pub(crate) fn next_config_write_gen() -> u64 {
+    CONFIG_WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub(crate) fn persist_config_snapshot_blocking(config: AppConfig, gen: u64, force_sync: bool) {
+    let lock = CONFIG_IO_LOCK.get_or_init(|| std::sync::Mutex::new(OrderedWriteGate::default()));
+    let Ok(mut gate) = lock.lock() else {
+        return;
+    };
+    if gen <= gate.last_written_gen {
+        return;
+    }
+    if !force_sync && gen < CONFIG_WRITE_GEN.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let _ = storage::save_config(&config);
+    gate.last_written_gen = gen;
+}
+
+pub(crate) fn spawn_persist_config_snapshot(config: AppConfig, gen: u64) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            persist_config_snapshot_blocking(config, gen, false);
+        });
+    } else {
+        persist_config_snapshot_blocking(config, gen, true);
+    }
+}
+
+pub(crate) fn next_presets_write_gen() -> u64 {
+    PRESETS_WRITE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub(crate) fn spawn_persist_custom_presets(presets: Vec<PresetItem>, gen: u64) {
+    let write_fn = move || {
+        let lock =
+            PRESETS_IO_LOCK.get_or_init(|| std::sync::Mutex::new(OrderedWriteGate::default()));
+        let Ok(mut gate) = lock.lock() else {
+            return;
+        };
+        if gen <= gate.last_written_gen
+            || gen < PRESETS_WRITE_GEN.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let _ = storage::save_custom_presets(&presets);
+        gate.last_written_gen = gen;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(write_fn);
+    } else {
+        write_fn();
+    }
+}
+
+struct CachedPreviewSvg {
+    path: PathBuf,
+    modified_nanos: u128,
+    byte_len: u64,
+    data_url: String,
+}
+
+static PREVIEW_SVG_CACHE: OnceLock<std::sync::Mutex<Option<CachedPreviewSvg>>> = OnceLock::new();
+
+pub(crate) fn invalidate_preview_svg_cache() {
+    if let Some(lock) = PREVIEW_SVG_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn cached_preview_svg_data_url(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let byte_len = meta.len();
+
+    let lock = PREVIEW_SVG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ref cached) = *guard {
+            if cached.path == path
+                && cached.modified_nanos == modified_nanos
+                && cached.byte_len == byte_len
+            {
+                return Some(cached.data_url.clone());
+            }
+        }
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    let sanitized = sanitize_svg_bytes(&bytes).ok()?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&sanitized);
+    let data_url = format!("data:image/svg+xml;base64,{encoded}");
+
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(CachedPreviewSvg {
+            path: path.to_path_buf(),
+            modified_nanos,
+            byte_len,
+            data_url: data_url.clone(),
+        });
+    }
+    Some(data_url)
+}
+
 pub(crate) fn build_preview_customization(
     config: &AppConfig,
     fallback_mascot: Option<&str>,
@@ -566,25 +698,22 @@ pub(crate) fn build_preview_customization(
     let path_str = config.custom_preview_svg_path.trim();
     if !path_str.is_empty() {
         let p = PathBuf::from(path_str);
-        if let Ok(bytes) = std::fs::read(&p) {
-            if let Ok(sanitized) = sanitize_svg_bytes(&bytes) {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&sanitized);
-                let name = if config.custom_preview_name.trim().is_empty() {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Custom Vector.svg")
-                        .to_string()
-                } else {
-                    config.custom_preview_name.clone()
-                };
-                return PreviewCustomizationPayload {
-                    has_custom_preview: true,
-                    custom_preview_name: name,
-                    custom_preview_data_url: format!("data:image/svg+xml;base64,{encoded}"),
-                    custom_preview_bg: bg,
-                    use_preview_as_app_icon: config.use_preview_as_app_icon,
-                };
-            }
+        if let Some(data_url) = cached_preview_svg_data_url(&p) {
+            let name = if config.custom_preview_name.trim().is_empty() {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Custom Vector.svg")
+                    .to_string()
+            } else {
+                config.custom_preview_name.clone()
+            };
+            return PreviewCustomizationPayload {
+                has_custom_preview: true,
+                custom_preview_name: name,
+                custom_preview_data_url: data_url,
+                custom_preview_bg: bg,
+                use_preview_as_app_icon: config.use_preview_as_app_icon,
+            };
         }
     }
 

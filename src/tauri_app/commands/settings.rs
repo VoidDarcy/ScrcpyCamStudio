@@ -85,43 +85,50 @@ pub async fn save_custom_preset(
     if trimmed.is_empty() {
         return Err("Preset name cannot be empty.".to_string());
     }
-    let mut g = state.inner.lock().await;
-    let slug: String = trimmed
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let id = format!("custom-{slug}-{}", Local::now().timestamp());
-    let item = PresetItem {
-        id: id.clone(),
-        name: trimmed.to_string(),
-        category: "Custom".to_string(),
-        badge: if settings.camera_ar.trim().is_empty() {
-            "Custom".to_string()
-        } else {
-            settings.camera_ar.clone()
-        },
-        description: format!(
-            "{} {} @ {} fps · {} Mbps",
-            settings.camera_facing,
-            settings.camera_ar,
-            settings.camera_fps,
-            settings.video_bitrate_mbps
-        ),
-        is_builtin: false,
-        settings: settings.clone(),
+    let (payload, presets_snap, config_snap) = {
+        let mut g = state.inner.lock().await;
+        let slug: String = trimmed
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let id = format!("custom-{slug}-{}", Local::now().timestamp());
+        let item = PresetItem {
+            id: id.clone(),
+            name: trimmed.to_string(),
+            category: "Custom".to_string(),
+            badge: if settings.camera_ar.trim().is_empty() {
+                "Custom".to_string()
+            } else {
+                settings.camera_ar.clone()
+            },
+            description: format!(
+                "{} {} @ {} fps · {} Mbps",
+                settings.camera_facing,
+                settings.camera_ar,
+                settings.camera_fps,
+                settings.video_bitrate_mbps
+            ),
+            is_builtin: false,
+            settings: settings.clone(),
+        };
+        g.custom_presets.push(item);
+        let presets_snap = (g.custom_presets.clone(), next_presets_write_gen());
+        let mut all = builtin_presets();
+        all.extend(g.custom_presets.clone());
+        g.all_presets = all;
+        g.active_preset_id = id;
+        g.settings = settings;
+        let config_snap = g.take_config_snapshot();
+        let entry = g.push_log("success", format!("Saved custom preset: {trimmed}"));
+        let _ = app.emit("studio://log", &entry);
+        (g.to_bootstrap_payload(), presets_snap, config_snap)
     };
-    g.custom_presets.push(item);
-    let _ = storage::save_custom_presets(&g.custom_presets);
-    let mut all = builtin_presets();
-    all.extend(g.custom_presets.clone());
-    g.all_presets = all;
-    g.active_preset_id = id;
-    g.settings = settings;
-    g.save_config_quiet();
-    let entry = g.push_log("success", format!("Saved custom preset: {trimmed}"));
-    let _ = app.emit("studio://log", &entry);
-    Ok(g.to_bootstrap_payload())
+    spawn_persist_custom_presets(presets_snap.0, presets_snap.1);
+    if let Some((cfg, gen)) = config_snap {
+        spawn_persist_config_snapshot(cfg, gen);
+    }
+    Ok(payload)
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -131,20 +138,24 @@ pub async fn delete_custom_preset(
     state: tauri::State<'_, BackendState>,
     preset_id: String,
 ) -> Result<BootstrapPayload, String> {
-    let mut g = state.inner.lock().await;
-    let before = g.custom_presets.len();
-    g.custom_presets.retain(|p| p.id != preset_id);
-    if g.custom_presets.len() == before {
-        return Err("Built-in presets cannot be deleted.".to_string());
-    }
-    let _ = storage::save_custom_presets(&g.custom_presets);
-    let mut all = builtin_presets();
-    all.extend(g.custom_presets.clone());
-    g.all_presets = all;
-    g.active_preset_id = "studio-default".to_string();
-    let entry = g.push_log("info", "Deleted custom preset.");
-    let _ = app.emit("studio://log", &entry);
-    Ok(g.to_bootstrap_payload())
+    let (payload, presets_snap) = {
+        let mut g = state.inner.lock().await;
+        let before = g.custom_presets.len();
+        g.custom_presets.retain(|p| p.id != preset_id);
+        if g.custom_presets.len() == before {
+            return Err("Built-in presets cannot be deleted.".to_string());
+        }
+        let presets_snap = (g.custom_presets.clone(), next_presets_write_gen());
+        let mut all = builtin_presets();
+        all.extend(g.custom_presets.clone());
+        g.all_presets = all;
+        g.active_preset_id = "studio-default".to_string();
+        let entry = g.push_log("info", "Deleted custom preset.");
+        let _ = app.emit("studio://log", &entry);
+        (g.to_bootstrap_payload(), presets_snap)
+    };
+    spawn_persist_custom_presets(presets_snap.0, presets_snap.1);
+    Ok(payload)
 }
 
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -177,6 +188,7 @@ pub async fn pick_preview_vector(
     let dest = storage::custom_preview_svg_file();
     std::fs::write(&dest, &sanitized)
         .map_err(|e| format!("Could not save custom preview SVG: {e}"))?;
+    invalidate_preview_svg_cache();
 
     let mut g = state.inner.lock().await;
     g.config.custom_preview_svg_path = dest.to_string_lossy().into_owned();
@@ -211,6 +223,7 @@ pub async fn upload_preview_vector_content(
         let dest = storage::custom_preview_svg_file();
         std::fs::write(&dest, &sanitized)
             .map_err(|e| format!("Could not save custom preview SVG: {e}"))?;
+        invalidate_preview_svg_cache();
         g.config.custom_preview_svg_path = dest.to_string_lossy().into_owned();
         g.config.custom_preview_name = clean_name.clone();
         g.save_config_quiet();
@@ -264,6 +277,7 @@ pub async fn reset_preview_vector(
     g.config.custom_preview_bg = "#4682b4".to_string();
     let was_icon = g.config.use_preview_as_app_icon;
     g.config.use_preview_as_app_icon = false;
+    invalidate_preview_svg_cache();
     if !is_tour {
         let _ = std::fs::remove_file(storage::custom_preview_svg_file());
         if was_icon {
@@ -384,7 +398,13 @@ pub async fn install_app_update(
     );
 
     platform::clear_host_dock_lock();
-    state.inner.lock().await.save_config_quiet();
+    let config_snap = state.inner.lock().await.take_config_snapshot();
+    if let Some((cfg, gen)) = config_snap {
+        let _ = tokio::task::spawn_blocking(move || {
+            persist_config_snapshot_blocking(cfg, gen, true);
+        })
+        .await;
+    }
     state.window_mirror_mgr.stop().await;
     state.photo_stream_mgr.stop().await;
     state.scrcpy_mgr.stop().await;
@@ -742,49 +762,56 @@ pub async fn import_presets_and_looks(
         return Err("Backup exceeds allowed item count limit (max 64 per section).".to_string());
     }
 
-    let mut g = state.inner.lock().await;
-    for mut p in bundle.custom_presets {
-        p.is_builtin = false;
-        if let Some(ex) = g.custom_presets.iter_mut().find(|x| x.id == p.id) {
-            *ex = p;
-        } else if g.custom_presets.len() < 64 {
-            g.custom_presets.push(p);
+    let (payload, presets_snap, config_snap) = {
+        let mut g = state.inner.lock().await;
+        for mut p in bundle.custom_presets {
+            p.is_builtin = false;
+            if let Some(ex) = g.custom_presets.iter_mut().find(|x| x.id == p.id) {
+                *ex = p;
+            } else if g.custom_presets.len() < 64 {
+                g.custom_presets.push(p);
+            }
         }
-    }
-    let _ = storage::save_custom_presets(&g.custom_presets);
-    let mut all = builtin_presets();
-    all.extend(g.custom_presets.clone());
-    g.all_presets = all;
+        let presets_snap = (g.custom_presets.clone(), next_presets_write_gen());
+        let mut all = builtin_presets();
+        all.extend(g.custom_presets.clone());
+        g.all_presets = all;
 
-    for look in bundle.saved_looks {
-        if let Some(ex) = g
-            .config
-            .saved_looks
-            .iter_mut()
-            .find(|x| x.name.eq_ignore_ascii_case(&look.name))
-        {
-            *ex = look;
-        } else if g.config.saved_looks.len() < 64 {
-            g.config.saved_looks.push(look);
+        for look in bundle.saved_looks {
+            if let Some(ex) = g
+                .config
+                .saved_looks
+                .iter_mut()
+                .find(|x| x.name.eq_ignore_ascii_case(&look.name))
+            {
+                *ex = look;
+            } else if g.config.saved_looks.len() < 64 {
+                g.config.saved_looks.push(look);
+            }
         }
-    }
-    for shot in bundle.named_framing_shots {
-        if let Some(ex) = g
-            .config
-            .named_framing_shots
-            .iter_mut()
-            .find(|x| x.id == shot.id || x.name.eq_ignore_ascii_case(&shot.name))
-        {
-            *ex = shot;
-        } else if g.config.named_framing_shots.len() < 64 {
-            g.config.named_framing_shots.push(shot);
+        for shot in bundle.named_framing_shots {
+            if let Some(ex) = g
+                .config
+                .named_framing_shots
+                .iter_mut()
+                .find(|x| x.id == shot.id || x.name.eq_ignore_ascii_case(&shot.name))
+            {
+                *ex = shot;
+            } else if g.config.named_framing_shots.len() < 64 {
+                g.config.named_framing_shots.push(shot);
+            }
         }
+        let config_snap = g.take_config_snapshot();
+        let entry = g.push_log(
+            "success",
+            "Imported presets, color looks, and framing shots.",
+        );
+        let _ = app.emit("studio://log", &entry);
+        (g.to_bootstrap_payload(), presets_snap, config_snap)
+    };
+    spawn_persist_custom_presets(presets_snap.0, presets_snap.1);
+    if let Some((cfg, gen)) = config_snap {
+        spawn_persist_config_snapshot(cfg, gen);
     }
-    g.save_config_quiet();
-    let entry = g.push_log(
-        "success",
-        "Imported presets, color looks, and framing shots.",
-    );
-    let _ = app.emit("studio://log", &entry);
-    Ok(Some(g.to_bootstrap_payload()))
+    Ok(Some(payload))
 }

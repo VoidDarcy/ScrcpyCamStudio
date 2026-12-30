@@ -183,6 +183,43 @@ pub(crate) async fn sync_dock_now(app: &AppHandle, state: &BackendState) {
     }
 }
 
+/// Coalesces rapid `WindowEvent::Moved` / `Resized` / `Focused` notifications into at most
+/// one active sync worker so window dragging never floods the Tokio runtime with redundant tasks.
+pub(crate) fn schedule_dock_sync(app: &AppHandle, state: &BackendState) {
+    use std::sync::atomic::Ordering;
+    state.dock_sync_gen.fetch_add(1, Ordering::AcqRel);
+    if state
+        .dock_sync_scheduled
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let h = app.clone();
+    let st = state.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let gen_before = st.dock_sync_gen.load(Ordering::Acquire);
+            sync_dock_now(&h, &st).await;
+            st.dock_notify.notify_one();
+            if st.dock_sync_gen.load(Ordering::Acquire) == gen_before {
+                st.dock_sync_scheduled.store(false, Ordering::Release);
+                if st.dock_sync_gen.load(Ordering::Acquire) == gen_before {
+                    break;
+                }
+                if st
+                    .dock_sync_scheduled
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+    });
+}
+
 pub(crate) async fn connect_obs_client(state: &BackendState) -> bool {
     let (use_remote, host, port, password, use_wss, obs_path) = {
         let g = state.inner.lock().await;
@@ -668,39 +705,38 @@ pub(crate) async fn build_photo_capture_payload(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     );
-    let photos_dir = out_path
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(storage::default_photos_dir);
     let filename = out_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_string();
-    let photos = storage::list_photos(&photos_dir);
-    let photo = photos
-        .iter()
-        .find(|p| p.name == filename)
-        .cloned()
-        .unwrap_or_else(|| PhotoFileItem {
-            name: filename,
-            full_path: out_path.to_string_lossy().into_owned(),
-            extension: ext,
-            width,
-            height,
-            size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
-            modified_at: Local::now(),
-        });
+    let modified_at = std::fs::metadata(out_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(chrono::DateTime::<Local>::from)
+        .unwrap_or_else(Local::now);
+    let photo = PhotoFileItem {
+        name: filename,
+        full_path: out_path.to_string_lossy().into_owned(),
+        extension: ext,
+        width,
+        height,
+        size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
+        modified_at,
+    };
 
-    {
+    let photos = {
         let mut g = state.inner.lock().await;
-        g.photos = photos.clone();
+        g.photos
+            .retain(|p| p.full_path != photo.full_path && p.name != photo.name);
+        g.photos.insert(0, photo.clone());
         let entry = g.push_log(
             "success",
             format!("Captured photo: {} ({width}x{height})", photo.name),
         );
         let _ = app.emit("studio://log", &entry);
-    }
+        g.photos.clone()
+    };
     let _ = app.emit("studio://photos", &photos);
 
     PhotoCapturePayload {

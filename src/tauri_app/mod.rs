@@ -89,6 +89,8 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
         obs_ws,
         dl_tx,
         dock_notify,
+        dock_sync_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dock_sync_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
 
     let backend_setup = backend.clone();
@@ -575,45 +577,40 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
 
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            let h = window.app_handle().clone();
-            let st = window.state::<BackendState>().inner().clone();
-            match event {
-                WindowEvent::Resized(_) => {
-                    let maximized = window.is_maximized().unwrap_or(false);
-                    let fullscreen = window.is_fullscreen().unwrap_or(false);
-                    let _ = h.emit(
-                        "studio://window-state",
-                        WindowStatePayload {
-                            maximized,
-                            fullscreen,
-                        },
-                    );
-                    tauri::async_runtime::spawn(async move {
-                        sync_dock_now(&h, &st).await;
-                        st.dock_notify.notify_one();
-                    });
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Resized(_) => {
+                let h = window.app_handle();
+                let st = window.state::<BackendState>();
+                let maximized = window.is_maximized().unwrap_or(false);
+                let fullscreen = window.is_fullscreen().unwrap_or(false);
+                let _ = h.emit(
+                    "studio://window-state",
+                    WindowStatePayload {
+                        maximized,
+                        fullscreen,
+                    },
+                );
+                schedule_dock_sync(h, st.inner());
+            }
+            WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
+                let h = window.app_handle();
+                let st = window.state::<BackendState>();
+                schedule_dock_sync(h, st.inner());
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                let st = window.state::<BackendState>().inner().clone();
+                let hide_to_tray = tauri::async_runtime::block_on(async {
+                    let g = st.inner.lock().await;
+                    g.config.minimize_to_tray_on_close && !g.tray_force_quit && g.tour_dir.is_none()
+                });
+                if hide_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
                 }
-                WindowEvent::Moved(_) | WindowEvent::Focused(true) => {
-                    tauri::async_runtime::spawn(async move {
-                        sync_dock_now(&h, &st).await;
-                        st.dock_notify.notify_one();
-                    });
-                }
-                WindowEvent::CloseRequested { api, .. } => {
-                    let hide_to_tray = tauri::async_runtime::block_on(async {
-                        let g = st.inner.lock().await;
-                        g.config.minimize_to_tray_on_close
-                            && !g.tray_force_quit
-                            && g.tour_dir.is_none()
-                    });
-                    if hide_to_tray {
-                        api.prevent_close();
-                        let _ = window.hide();
-                        return;
-                    }
-                    platform::clear_host_dock_lock();
-                    tauri::async_runtime::block_on(async {
+                platform::clear_host_dock_lock();
+                tauri::async_runtime::block_on(async {
+                    let config_snap = {
                         let mut g = st.inner.lock().await;
                         g.user_requested_stop = true;
                         if let Some(flag) = g.reconnect_cancel.take() {
@@ -631,16 +628,18 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                         if let Some(mut qr) = g.active_qr.take() {
                             qr.zeroize();
                         }
-                        g.save_config_quiet();
-                        drop(g);
-                        st.window_mirror_mgr.stop().await;
-                        st.photo_stream_mgr.stop().await;
-                        st.scrcpy_mgr.stop().await;
-                        st.obs_ws.disconnect().await;
-                    });
-                }
-                _ => {}
+                        g.take_config_snapshot()
+                    };
+                    if let Some((cfg, gen)) = config_snap {
+                        persist_config_snapshot_blocking(cfg, gen, true);
+                    }
+                    st.window_mirror_mgr.stop().await;
+                    st.photo_stream_mgr.stop().await;
+                    st.scrcpy_mgr.stop().await;
+                    st.obs_ws.disconnect().await;
+                });
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::session::bootstrap_state,
