@@ -80,6 +80,7 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
     let initial_state = InnerState::new(tour_dir);
     let use_custom_icon = initial_state.config.use_preview_as_app_icon;
     let initial_hotkeys = initial_state.config.hotkeys.clone();
+    let initial_minimize_to_tray = initial_state.config.minimize_to_tray_on_close;
     let inner = Arc::new(Mutex::new(initial_state));
     let backend = BackendState {
         inner,
@@ -89,11 +90,17 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
         obs_ws,
         dl_tx,
         dock_notify,
+        minimize_to_tray_on_close: Arc::new(std::sync::atomic::AtomicBool::new(
+            initial_minimize_to_tray,
+        )),
+        tray_force_quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        closing_in_progress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        global_shortcuts_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        is_tour_mode,
     };
 
     let backend_setup = backend.clone();
     tauri::Builder::default()
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(backend.clone())
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -110,17 +117,38 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                         let _ = h_tray.emit("studio://log", &entry);
                     });
                 }
-                let hk_warnings = hotkeys::register_all_hotkeys(&handle, &initial_hotkeys);
-                if !hk_warnings.is_empty() {
-                    let st_hk = backend_setup.clone();
-                    let h_hk = handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let entry = st_hk.inner.lock().await.push_log(
-                            "warn",
-                            format!("Global hotkey collision: {}", hk_warnings.join("; ")),
-                        );
-                        let _ = h_hk.emit("studio://log", &entry);
-                    });
+                match app
+                    .handle()
+                    .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+                {
+                    Ok(()) => {
+                        backend_setup
+                            .global_shortcuts_ready
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        let hk_warnings = hotkeys::register_all_hotkeys(&handle, &initial_hotkeys);
+                        if !hk_warnings.is_empty() {
+                            let st_hk = backend_setup.clone();
+                            let h_hk = handle.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let entry = st_hk.inner.lock().await.push_log(
+                                    "warn",
+                                    format!("Global hotkey collision: {}", hk_warnings.join("; ")),
+                                );
+                                let _ = h_hk.emit("studio://log", &entry);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let st_hk = backend_setup.clone();
+                        let h_hk = handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let entry = st_hk.inner.lock().await.push_log(
+                                "warn",
+                                format!("Global shortcuts plugin unavailable: {err}"),
+                            );
+                            let _ = h_hk.emit("studio://log", &entry);
+                        });
+                    }
                 }
             }
             let host_hwnd = host_hwnd_from_app(&handle);
@@ -601,42 +629,52 @@ pub fn run(tour_dir: Option<PathBuf>) -> Result<(), String> {
                     });
                 }
                 WindowEvent::CloseRequested { api, .. } => {
-                    let hide_to_tray = tauri::async_runtime::block_on(async {
-                        let g = st.inner.lock().await;
-                        g.config.minimize_to_tray_on_close
-                            && !g.tray_force_quit
-                            && g.tour_dir.is_none()
-                    });
+                    let hide_to_tray = st
+                        .minimize_to_tray_on_close
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && !st
+                            .tray_force_quit
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        && !st.is_tour_mode;
                     if hide_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
                         return;
                     }
+                    api.prevent_close();
+                    if st
+                        .closing_in_progress
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        return;
+                    }
                     platform::clear_host_dock_lock();
-                    tauri::async_runtime::block_on(async {
-                        let mut g = st.inner.lock().await;
-                        g.user_requested_stop = true;
-                        if let Some(flag) = g.reconnect_cancel.take() {
-                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tauri::async_runtime::spawn(async move {
+                        {
+                            let mut g = st.inner.lock().await;
+                            g.user_requested_stop = true;
+                            if let Some(flag) = g.reconnect_cancel.take() {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if let Some(flag) = g.export_cancel.take() {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if let Some(flag) = g.qr_cancel.take() {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if let Some(mut handle) = g.mdns_handle.take() {
+                                handle.stop();
+                            }
+                            if let Some(mut qr) = g.active_qr.take() {
+                                qr.zeroize();
+                            }
+                            g.save_config_quiet();
                         }
-                        if let Some(flag) = g.export_cancel.take() {
-                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        if let Some(flag) = g.qr_cancel.take() {
-                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        if let Some(mut handle) = g.mdns_handle.take() {
-                            handle.stop();
-                        }
-                        if let Some(mut qr) = g.active_qr.take() {
-                            qr.zeroize();
-                        }
-                        g.save_config_quiet();
-                        drop(g);
                         st.window_mirror_mgr.stop().await;
                         st.photo_stream_mgr.stop().await;
                         st.scrcpy_mgr.stop().await;
                         st.obs_ws.disconnect().await;
+                        h.exit(0);
                     });
                 }
                 _ => {}

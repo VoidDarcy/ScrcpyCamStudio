@@ -248,7 +248,9 @@ pub async fn wireless_qr_start(
                             .await
                         {
                             Ok(_) => {
-                                paired_ip = cand.host_port.split(':').next().map(str::to_string);
+                                paired_ip =
+                                    wireless_adb::extract_host_from_host_port(&cand.host_port)
+                                        .map(str::to_string);
                                 let entry = st_w.inner.lock().await.push_log(
                                     "success",
                                     format!("QR paired with {}", cand.host_port),
@@ -268,7 +270,9 @@ pub async fn wireless_qr_start(
                             }
                         }
                     } else if let Some(ref ip) = paired_ip {
-                        if cand.kind == "connect" && cand.host_port.starts_with(ip.as_str()) {
+                        if cand.kind == "connect"
+                            && wireless_adb::host_port_matches_host(&cand.host_port, ip)
+                        {
                             match wireless_adb::connect_device(&adb_path, &cand.host_port).await {
                                 Ok(msg) => {
                                     let entry = st_w.inner.lock().await.push_log("success", msg);
@@ -305,10 +309,15 @@ pub async fn wireless_qr_start(
 
         browser.stop();
         let mut g = st_w.inner.lock().await;
-        if let Some(mut qr) = g.active_qr.take() {
-            qr.zeroize();
+        if g.qr_cancel
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+        {
+            if let Some(mut qr) = g.active_qr.take() {
+                qr.zeroize();
+            }
+            g.qr_cancel = None;
         }
-        g.qr_cancel = None;
     });
 
     Ok(public_payload)

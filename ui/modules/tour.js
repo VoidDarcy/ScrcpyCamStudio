@@ -240,14 +240,14 @@ export async function runTour(deps) {
   const tintFieldOp = parseFloat(getComputedStyle($("slider-grade-tint").closest(".field")).opacity || "1");
   if (
     !floatHostTour.classList.contains("is-scrubbing") ||
-    $("cam-grade-btn") !== null ||
+    $("cam-open-grade-btn") === null ||
     tempBadgeBg !== "rgba(0, 0, 0, 0)" ||
     tempFieldStyle.backgroundColor === "rgba(0, 0, 0, 0)" ||
     tempFieldStyle.borderTopColor === "rgba(0, 0, 0, 0)" ||
     tempFieldOp < 0.99 ||
     tintFieldOp > 0.01
   ) {
-    throw new Error(`Slider solo scrub failed: camGradeBtn=${$("cam-grade-btn")} badgeBg=${tempBadgeBg} fieldBg=${tempFieldStyle.backgroundColor} fieldBorder=${tempFieldStyle.borderTopColor} tempOp=${tempFieldOp} tintOp=${tintFieldOp}`);
+    throw new Error(`Slider solo scrub failed: camOpenGradeBtn=${Boolean($("cam-open-grade-btn"))} badgeBg=${tempBadgeBg} fieldBg=${tempFieldStyle.backgroundColor} fieldBorder=${tempFieldStyle.borderTopColor} tempOp=${tempFieldOp} tintOp=${tintFieldOp}`);
   }
   await snap("05f_photo_grade_slider_solo", 160);
   tempTour.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, button: 0, pointerId: 22, clientX: tCx, clientY: tCy }));
@@ -401,14 +401,14 @@ export async function runTour(deps) {
   $("btn-grade-3d").click();
   await snap("08e_pro_grade_teal_3d", 740);
   if (
-    $("grade-effects-layer-canvas") !== null ||
+    $("grade-layer-effects") === null ||
     $("preview-grade-canvas").classList.contains("hidden") ||
     !($("preview-grade-canvas").style.clipPath || "").startsWith("polygon(") ||
     $("preview-chicken-wrap").classList.contains("grade-hidden-vec") ||
     ($("grade-overhang-cutout")?.getAttribute("points") || "").length <= 10
   ) {
     throw new Error(
-      `Optical 3D mask check failed: fxCanvas=${$("grade-effects-layer-canvas")} clip=${$("preview-grade-canvas").style.clipPath} vecHidden=${$("preview-chicken-wrap").classList.contains("grade-hidden-vec")} maskPtsLen=${($("grade-overhang-cutout")?.getAttribute("points") || "").length}`
+      `Optical 3D mask check failed: fxLayer=${Boolean($("grade-layer-effects"))} clip=${$("preview-grade-canvas").style.clipPath} vecHidden=${$("preview-chicken-wrap").classList.contains("grade-hidden-vec")} maskPtsLen=${($("grade-overhang-cutout")?.getAttribute("points") || "").length}`
     );
   }
 

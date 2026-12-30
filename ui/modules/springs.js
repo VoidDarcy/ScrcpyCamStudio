@@ -18,6 +18,16 @@ export const M3_SPRINGS = {
   slowEffects: { k: 520, zeta: 1.0 },
 };
 
+export const tabSpring = {
+  x: { cur: 4, vel: 0, tgt: 4 },
+  w: { cur: 140, vel: 0, tgt: 140 },
+  lift: { cur: 0, vel: 0, tgt: 0 },
+  gliding: false,
+  initialized: false,
+  rafId: 0,
+  lastMs: 0,
+};
+
 export function animateReveal(el, fromTransform, duration = 340) {
   if (!el || prefersReducedMotion()) return;
   el.getAnimations?.().forEach((a) => a.cancel());

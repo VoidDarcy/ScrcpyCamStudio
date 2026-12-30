@@ -72,6 +72,20 @@ fn dispatch_hotkey_action(app: &AppHandle, action: HotkeyAction) {
 /// Registers configured global hotkeys individually so one collision never blocks others or startup.
 /// Returns a list of human-readable warnings for combos that failed to register.
 pub fn register_all_hotkeys(app: &AppHandle, cfg: &HotkeyConfig) -> Vec<String> {
+    let plugin_ready = app
+        .try_state::<BackendState>()
+        .map(|st| {
+            st.global_shortcuts_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+        .unwrap_or(false);
+    if !plugin_ready {
+        return if cfg.enabled {
+            vec!["Global shortcuts plugin is not active in this session.".to_string()]
+        } else {
+            Vec::new()
+        };
+    }
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
     if !cfg.enabled {

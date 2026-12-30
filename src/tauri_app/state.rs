@@ -303,6 +303,11 @@ pub struct BackendState {
     pub obs_ws: ObsWsClient,
     pub dl_tx: mpsc::UnboundedSender<DownloadProgress>,
     pub dock_notify: Arc<Notify>,
+    pub minimize_to_tray_on_close: Arc<std::sync::atomic::AtomicBool>,
+    pub tray_force_quit: Arc<std::sync::atomic::AtomicBool>,
+    pub closing_in_progress: Arc<std::sync::atomic::AtomicBool>,
+    pub global_shortcuts_ready: Arc<std::sync::atomic::AtomicBool>,
+    pub is_tour_mode: bool,
 }
 
 impl InnerState {
@@ -312,10 +317,12 @@ impl InnerState {
         let mut all_presets = builtin_presets();
         all_presets.extend(custom_presets.clone());
 
-        let settings = config
-            .last_settings
-            .clone()
-            .unwrap_or_else(|| all_presets[0].settings.clone());
+        let settings = config.last_settings.clone().unwrap_or_else(|| {
+            all_presets
+                .first()
+                .map(|p| p.settings.clone())
+                .unwrap_or_default()
+        });
         let show_setup = if tour_dir.is_some() {
             true
         } else {

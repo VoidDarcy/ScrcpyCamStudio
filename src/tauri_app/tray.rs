@@ -96,6 +96,14 @@ pub fn init_tray(app: &tauri::App) -> Result<(), String> {
             "tray_quit" => {
                 let h = app_h.clone();
                 let st = app_h.state::<BackendState>().inner().clone();
+                st.tray_force_quit
+                    .store(true, std::sync::atomic::Ordering::Release);
+                if st
+                    .closing_in_progress
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return;
+                }
                 tauri::async_runtime::spawn(async move {
                     platform::clear_host_dock_lock();
                     {

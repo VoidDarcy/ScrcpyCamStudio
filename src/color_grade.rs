@@ -628,11 +628,27 @@ pub fn encode_png_with_metadata(
     software: &str,
     preset_note: &str,
 ) -> AppResult<Vec<u8>> {
-    let decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let decoder = png::Decoder::new_with_limits(
+        Cursor::new(png_bytes),
+        png::Limits {
+            bytes: crate::storage::MAX_PHOTO_PNG_BYTES,
+        },
+    );
     let mut reader = decoder
         .read_info()
         .map_err(|e| AppError::Message(format!("PNG decode header failed: {e}")))?;
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    let out_size = reader.output_buffer_size();
+    crate::storage::validate_png_bounds(
+        hdr.width,
+        hdr.height,
+        out_size,
+        crate::storage::MAX_PHOTO_PNG_DIM,
+        crate::storage::MAX_PHOTO_PNG_BYTES,
+        "photo",
+    )
+    .map_err(AppError::Message)?;
+    let mut raw = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut raw)
         .map_err(|e| AppError::Message(format!("PNG decode frame failed: {e}")))?;
@@ -662,11 +678,27 @@ pub fn apply_grade_to_png_bytes(
     s: &ColorGradeSettings,
     custom_lut: Option<&CubeLut3D>,
 ) -> AppResult<Vec<u8>> {
-    let decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let decoder = png::Decoder::new_with_limits(
+        Cursor::new(png_bytes),
+        png::Limits {
+            bytes: crate::storage::MAX_PHOTO_PNG_BYTES,
+        },
+    );
     let mut reader = decoder
         .read_info()
         .map_err(|e| AppError::Message(format!("PNG decode header failed: {e}")))?;
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    let out_size = reader.output_buffer_size();
+    crate::storage::validate_png_bounds(
+        hdr.width,
+        hdr.height,
+        out_size,
+        crate::storage::MAX_PHOTO_PNG_DIM,
+        crate::storage::MAX_PHOTO_PNG_BYTES,
+        "photo",
+    )
+    .map_err(AppError::Message)?;
+    let mut raw = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut raw)
         .map_err(|e| AppError::Message(format!("PNG decode frame failed: {e}")))?;

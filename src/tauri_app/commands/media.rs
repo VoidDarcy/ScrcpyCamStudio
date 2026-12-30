@@ -187,11 +187,25 @@ pub async fn save_captured_photo_png(
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return Err("Captured image payload is not a valid PNG.".to_string());
     }
-    let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+    let decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(&bytes),
+        png::Limits {
+            bytes: storage::MAX_PHOTO_PNG_BYTES,
+        },
+    );
     let reader = decoder
         .read_info()
         .map_err(|e| format!("Corrupt PNG image header: {e}"))?;
     let info = reader.info();
+    let out_size = reader.output_buffer_size();
+    storage::validate_png_bounds(
+        info.width,
+        info.height,
+        out_size,
+        storage::MAX_PHOTO_PNG_DIM,
+        storage::MAX_PHOTO_PNG_BYTES,
+        "photo",
+    )?;
     let (width, height) = (info.width, info.height);
 
     let photos_dir = storage::default_photos_dir();
@@ -218,11 +232,36 @@ fn encode_photo_output(
     preset_note: &str,
 ) -> Result<(Vec<u8>, u32, u32, &'static str), String> {
     let (fmt_key, ext) = normalize_photo_format(format);
-    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(png_bytes),
+        png::Limits {
+            bytes: storage::MAX_PHOTO_PNG_BYTES,
+        },
+    );
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("Corrupt PNG image header: {e}"))?;
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    let out_size = reader.output_buffer_size();
+    storage::validate_png_bounds(
+        hdr.width,
+        hdr.height,
+        out_size,
+        storage::MAX_PHOTO_PNG_DIM,
+        storage::MAX_PHOTO_PNG_BYTES,
+        "photo",
+    )?;
+    let rgba_len = (hdr.width as usize)
+        .checked_mul(hdr.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "Photo PNG dimensions overflow RGBA buffer size.".to_string())?;
+    if rgba_len > storage::MAX_PHOTO_PNG_BYTES {
+        return Err(format!(
+            "photo PNG RGBA size ({rgba_len} bytes) exceeds maximum allowed ({} bytes).",
+            storage::MAX_PHOTO_PNG_BYTES
+        ));
+    }
+    let mut raw = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut raw)
         .map_err(|e| format!("Failed decoding PNG frame: {e}"))?;
@@ -239,21 +278,21 @@ fn encode_photo_output(
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => slice.to_vec(),
         png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_len);
             for px in slice.as_chunks::<3>().0 {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_len);
             for px in slice.as_chunks::<2>().0 {
                 out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             out
         }
         png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            let mut out = Vec::with_capacity(rgba_len);
             for &g in slice {
                 out.extend_from_slice(&[g, g, g, 255]);
             }

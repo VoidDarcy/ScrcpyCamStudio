@@ -260,7 +260,12 @@ pub async fn export_graded_recording(
     let was_canceled = cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
     {
         let mut g = state.inner.lock().await;
-        g.export_cancel = None;
+        if g.export_cancel
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_flag))
+        {
+            g.export_cancel = None;
+        }
     }
     let _ = app.emit(
         "studio://export-progress",

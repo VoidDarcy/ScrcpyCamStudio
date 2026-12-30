@@ -4,7 +4,7 @@ import {
   LUT_PRESET_LABELS, LUT_PRESET_INDEX, store, ensureGradeObj,
 } from "./modules/state.js";
 import {
-  prefersReducedMotion, M3_SPRINGS, animateReveal, animateHiddenToggle,
+  prefersReducedMotion, M3_SPRINGS, tabSpring, animateReveal, animateHiddenToggle,
   animateCardCascade, stepM3Spring, stepSpring, updateRangeFill, clampFloatingRect,
 } from "./modules/springs.js";
 import {
@@ -26,8 +26,18 @@ import {
 } from "./modules/wireless.js";
 import { createHotkeysShotsController } from "./modules/hotkeys-shots.js";
 
-// Kick off Rust state hydration immediately while HTML/DOM finishes parsing
-const earlyBootPromise = invoke("bootstrap_state");
+// Kick off Rust state hydration immediately when Tauri IPC is ready, catching rejections safely
+let earlyBootPromise = null;
+function getEarlyBootPromise() {
+  if (!earlyBootPromise && window.__TAURI__?.core?.invoke) {
+    earlyBootPromise = invoke("bootstrap_state").then(
+      (payload) => ({ ok: true, payload }),
+      (error) => ({ ok: false, error })
+    );
+  }
+  return earlyBootPromise;
+}
+getEarlyBootPromise();
 
 // Instantiate modular domain controllers sharing canonical store
 const obsCtrl = createObsController({
@@ -4958,58 +4968,95 @@ function wireEvents() {
 }
 
 async function wireBackendEvents() {
+  const isReady = () => Boolean(store.boot && store.S);
   await Promise.all([
-    listen("studio://session", (e) => applySessionState(e.payload)),
-    listen("studio://log", (e) => appendLog(e.payload)),
+    listen("studio://session", (e) => {
+      if (!isReady() || !e.payload) return;
+      applySessionState(e.payload);
+    }),
+    listen("studio://log", (e) => {
+      if (!e.payload) return;
+      appendLog(e.payload);
+    }),
     listen("studio://obs", (e) => {
-      if (store.boot) store.boot.obs_connected = Boolean(e.payload.connected);
-      $("obs-dot").className = `dot ${e.payload.connected ? "mint" : ""}`;
-      $("obs-status-text").textContent = e.payload.label;
+      if (!isReady() || !e.payload) return;
+      store.boot.obs_connected = Boolean(e.payload.connected);
+      const obsDot = $("obs-dot");
+      if (obsDot) obsDot.className = `dot ${e.payload.connected ? "mint" : ""}`;
+      const obsLbl = $("obs-status-text");
+      if (obsLbl) obsLbl.textContent = e.payload.label;
       syncObsOutputButtons(Boolean(e.payload.connected));
       syncGradeUi();
     }),
-    listen("studio://obs-sources", (e) => renderObsSources(e.payload || [])),
-    listen("studio://phone-health", (e) => renderPhoneHealth(e.payload)),
+    listen("studio://obs-sources", (e) => {
+      if (!isReady()) return;
+      renderObsSources(e.payload || []);
+    }),
+    listen("studio://phone-health", (e) => {
+      if (!isReady()) return;
+      renderPhoneHealth(e.payload);
+    }),
     listen("studio://preview-customization", (e) => {
-      if (e.payload) applyPreviewCustomization(e.payload, false);
+      if (!isReady() || !e.payload) return;
+      applyPreviewCustomization(e.payload, false);
     }),
     listen("studio://settings-sync", (e) => {
-      if (e.payload) {
-        store.S = e.payload;
-        reloadCustomLutIfNeeded();
-        syncSettingsUi();
-        syncGradeUi();
-        renderPreviewDom();
-      }
+      if (!isReady() || !e.payload) return;
+      store.S = e.payload;
+      reloadCustomLutIfNeeded();
+      syncSettingsUi();
+      syncGradeUi();
+      renderPreviewDom();
     }),
-    listen("studio://devices", (e) => renderDevices(e.payload.devices, e.payload.phone_status_label)),
-    listen("studio://binaries", (e) => renderBinaries(e.payload.binaries, e.payload.tools_status_label)),
+    listen("studio://devices", (e) => {
+      if (!isReady() || !e.payload) return;
+      renderDevices(e.payload.devices, e.payload.phone_status_label);
+    }),
+    listen("studio://binaries", (e) => {
+      if (!isReady() || !e.payload) return;
+      renderBinaries(e.payload.binaries, e.payload.tools_status_label);
+    }),
     listen("studio://cameras", (e) => {
-      $("probe-summary").textContent = e.payload.summary;
+      if (!isReady() || !e.payload) return;
+      const sum = $("probe-summary");
+      if (sum) sum.textContent = e.payload.summary;
       populateProbedControls(
         e.payload.cameras || [],
         e.payload.video_encoders,
         e.payload.audio_encoders
       );
     }),
-    listen("studio://recordings", (e) => renderRecordings(e.payload)),
-    listen("studio://photos", (e) => renderPhotos(e.payload)),
+    listen("studio://recordings", (e) => {
+      if (!isReady()) return;
+      renderRecordings(e.payload || []);
+    }),
+    listen("studio://photos", (e) => {
+      if (!isReady()) return;
+      renderPhotos(e.payload || []);
+    }),
     listen("studio://download", (e) => {
-      $("missing-scrcpy-banner").classList.remove("hidden");
-      $("dl-progress-wrap").classList.remove("hidden");
-      $("dl-stage-text").textContent = e.payload.stage;
+      if (!e.payload) return;
+      $("missing-scrcpy-banner")?.classList.remove("hidden");
+      $("dl-progress-wrap")?.classList.remove("hidden");
+      const stageEl = $("dl-stage-text");
+      if (stageEl) stageEl.textContent = e.payload.stage;
       if (e.payload.total_bytes > 0) {
         const pct = Math.min(100, (e.payload.downloaded_bytes / e.payload.total_bytes) * 100);
-        $("dl-progress-fill").style.width = `${pct.toFixed(1)}%`;
+        const fill = $("dl-progress-fill");
+        if (fill) fill.style.width = `${pct.toFixed(1)}%`;
       }
     }),
-    listen("studio://download-done", (e) => renderBinaries(e.payload.binaries, e.payload.tools_status_label)),
+    listen("studio://download-done", (e) => {
+      if (!isReady() || !e.payload) return;
+      renderBinaries(e.payload.binaries, e.payload.tools_status_label);
+    }),
     listen("studio://window-state", (e) => {
       document.body.classList.toggle("win-maximized", Boolean(e.payload?.maximized));
       document.body.classList.toggle("win-fullscreen", Boolean(e.payload?.fullscreen));
       scheduleStageRectSync();
     }),
     listen("studio://photo-stream", (e) => {
+      if (!isReady()) return;
       if (e.payload?.active && e.payload?.ws_url) {
         connectPhotoStream(e.payload.ws_url);
       } else {
@@ -5017,6 +5064,7 @@ async function wireBackendEvents() {
       }
     }),
     listen("studio://mirror-stream", (e) => {
+      if (!isReady()) return;
       if (e.payload?.active && e.payload?.ws_url) {
         connectMirrorStream(e.payload.ws_url);
       } else {
@@ -5032,50 +5080,129 @@ async function wireBackendEvents() {
       if (installBtn) installBtn.textContent = stage;
       if (status) status.textContent = stage;
     }),
-    listen("studio://obs-event", (e) => handleObsEvent(e.payload)),
-    listen("studio://wifi-mdns-candidate", (e) => handleMdnsCandidate(e.payload)),
-    listen("studio://wifi-qr-status", (e) => handleQrStatus(e.payload)),
-    listen("studio://reconnect-state", (e) => handleReconnectState(e.payload)),
-    listen("studio://export-progress", (e) => handleExportProgress(e.payload)),
-    listen("studio://hotkey-action", (e) => hotkeysShotsCtrl.handleHotkeyAction(e.payload)),
+    listen("studio://obs-event", (e) => {
+      if (!isReady() || !e.payload) return;
+      handleObsEvent(e.payload);
+    }),
+    listen("studio://wifi-mdns-candidate", (e) => {
+      if (!isReady() || !e.payload) return;
+      handleMdnsCandidate(e.payload);
+    }),
+    listen("studio://wifi-qr-status", (e) => {
+      if (!isReady() || !e.payload) return;
+      handleQrStatus(e.payload);
+    }),
+    listen("studio://reconnect-state", (e) => {
+      if (!isReady() || !e.payload) return;
+      handleReconnectState(e.payload);
+    }),
+    listen("studio://export-progress", (e) => {
+      if (!isReady() || !e.payload) return;
+      handleExportProgress(e.payload);
+    }),
+    listen("studio://hotkey-action", (e) => {
+      if (!isReady() || !e.payload) return;
+      hotkeysShotsCtrl.handleHotkeyAction(e.payload);
+    }),
   ]);
 }
 
+function showStartupErrorOverlay(err) {
+  const detail = String(err?.stack || err?.message || err || "Unknown startup error");
+  console.error("Scrcpy Cam Studio fatal startup error:", err);
+  let overlay = $("studio-startup-error");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "studio-startup-error";
+    overlay.style.cssText =
+      "position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;" +
+      "background:#0a0a0d;color:#f5f5f7;font-family:system-ui,-apple-system,sans-serif;padding:24px;";
+    const card = document.createElement("div");
+    card.style.cssText =
+      "max-width:560px;width:100%;background:#16161b;border:1px solid rgba(255,255,255,0.14);" +
+      "border-radius:16px;padding:24px;box-shadow:0 24px 64px rgba(0,0,0,0.65);";
+    const heading = document.createElement("h2");
+    heading.textContent = "Scrcpy Cam Studio failed to initialize";
+    heading.style.cssText = "margin:0 0 10px;font-size:18px;font-weight:600;color:#ff6b6b;";
+    const desc = document.createElement("p");
+    desc.textContent =
+      "A startup error prevented the studio interface from loading. You can reload below or inspect crash.log in the app data folder.";
+    desc.style.cssText = "margin:0 0 14px;font-size:13px;line-height:1.5;color:#b8b8c2;";
+    const pre = document.createElement("pre");
+    pre.id = "studio-startup-error-detail";
+    pre.style.cssText =
+      "margin:0 0 16px;padding:12px;border-radius:10px;background:#0d0d11;color:#ffd2d2;" +
+      "font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word;max-height:220px;overflow:auto;";
+    const reloadBtn = document.createElement("button");
+    reloadBtn.type = "button";
+    reloadBtn.textContent = "Reload Studio";
+    reloadBtn.style.cssText =
+      "padding:9px 18px;border-radius:999px;border:none;background:#f5f5f7;color:#0a0a0d;" +
+      "font-size:13px;font-weight:600;cursor:pointer;";
+    reloadBtn.onclick = () => window.location?.reload?.();
+    card.appendChild(heading);
+    card.appendChild(desc);
+    card.appendChild(pre);
+    card.appendChild(reloadBtn);
+    overlay.appendChild(card);
+    document.body?.appendChild(overlay);
+  }
+  const detailEl = $("studio-startup-error-detail");
+  if (detailEl) detailEl.textContent = detail;
+}
 
+let initStarted = false;
 async function init() {
-  const eventsPromise = wireBackendEvents();
-  enhanceAllSelects();
-  wireEvents();
-  const payload = await earlyBootPromise;
-  applyBootstrap(payload);
-  await eventsPromise;
-  if (payload.tour_dir) {
-    import("./modules/tour.js")
-      .then(({ runTour }) =>
-        runTour({
-          applyPreviewCustomization,
-          getTabButton,
-          renderTabLensDom,
-          renderUpdatePill,
-          setPreviewEditorOpen,
-          setProGradeOpen,
-          snapLiquidTabTo,
-          tabSpring,
-          update3dStackVisuals,
-        })
-      )
-      .catch((err) => {
-        console.error("Tour failed:", err);
-        invoke("tour_signal", {
-          stageName: "TOUR_ERR_" + String(err?.message || err).replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 80),
-          done: false,
-        }).catch(() => {});
-      });
-  } else {
-    setTimeout(() => {
-      invoke("check_app_update").then(renderUpdatePill).catch(() => {});
-    }, 2400);
+  if (initStarted) return;
+  initStarted = true;
+  try {
+    enhanceAllSelects();
+    wireEvents();
+    const bootPromise = getEarlyBootPromise();
+    if (!bootPromise) {
+      throw new Error("Tauri IPC bridge (window.__TAURI__) is unavailable.");
+    }
+    const bootResult = await bootPromise;
+    if (!bootResult.ok) {
+      throw bootResult.error || new Error("bootstrap_state IPC call failed.");
+    }
+    const payload = bootResult.payload;
+    applyBootstrap(payload);
+    await wireBackendEvents();
+    if (payload.tour_dir) {
+      import("./modules/tour.js")
+        .then(({ runTour }) =>
+          runTour({
+            applyPreviewCustomization,
+            getTabButton,
+            renderTabLensDom,
+            renderUpdatePill,
+            setPreviewEditorOpen,
+            setProGradeOpen,
+            snapLiquidTabTo,
+            tabSpring,
+            update3dStackVisuals,
+          })
+        )
+        .catch((err) => {
+          console.error("Tour failed:", err);
+          invoke("tour_signal", {
+            stageName: "TOUR_ERR_" + String(err?.message || err).replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 80),
+            done: false,
+          }).catch(() => {});
+        });
+    } else {
+      setTimeout(() => {
+        invoke("check_app_update").then(renderUpdatePill).catch(() => {});
+      }, 2400);
+    }
+  } catch (err) {
+    showStartupErrorOverlay(err);
   }
 }
 
-window.addEventListener("DOMContentLoaded", init);
+if (document.readyState === "loading") {
+  window.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}

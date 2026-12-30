@@ -664,6 +664,9 @@ pub async fn set_minimize_to_tray(
     state: tauri::State<'_, BackendState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    state
+        .minimize_to_tray_on_close
+        .store(enabled, std::sync::atomic::Ordering::Release);
     let mut g = state.inner.lock().await;
     g.config.minimize_to_tray_on_close = enabled;
     g.save_config_quiet();
